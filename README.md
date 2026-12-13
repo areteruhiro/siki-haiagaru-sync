@@ -81,7 +81,7 @@ PCから渡すファイルは **siki-reading-history.v1.json**、スマホから
 
 1. Sikiで **Tools → Home Path** を開きます。そのプロファイルの `plugins` フォルダに、このリポジトリのファイルを `siki-haiagaru-sync` というフォルダ名で展開します。Windowsでは、ZIP内のフォルダではなく、その中にあるファイル一式をコピーします。
 2. `sync-config.example.json` をコピーし、同じ場所に `sync-config.json` として保存します。配布済みツールを直接更新するときに自分の設定が消えないよう、この名前はGitで管理していません。
-3. `backupDirectory` をSikiの設定バックアップZIPの保存先、`exchangeDirectory` をPCとスマホで共有するフォルダ、`receivedDirectory` をPCでスマホから受け取るファイルの保存先に変更します。MEGAを使う場合、`exchangeDirectory` にはMEGAデスクトップの同期フォルダ内に作った専用フォルダを指定します。スマホのHaiagaru設定でも**同じ場所**を選びます。PC側の `receivedDirectory` は共有フォルダ外に置くと、スマホへ再送する履歴とPCで受け取った履歴を分けられます。
+3. `backupDirectory` をSikiの設定バックアップZIPの保存先、`exchangeDirectory` をPCとスマホで共有するフォルダ、`receivedDirectory` をPCでスマホから受け取るファイルの保存先に変更し、エクスプローラーやファイルマネージャーでそのフォルダを先に作ります。MEGAを使う場合、`exchangeDirectory` にはMEGAデスクトップの同期フォルダ内に作った専用フォルダを指定します。スマホのHaiagaru設定でも**同じ場所**を選びます。PC側の `receivedDirectory` は共有フォルダ外に置くと、スマホへ再送する履歴とPCで受け取った履歴を分けられます。
 4. Pythonが見つからない環境では `pythonExecutable` にPython実行ファイルを指定します。Windowsは `py` と `["-3", "-I"]`、macOS/Linuxは `python3` と `["-I"]` が標準例です。
 5. `intervalMinutes` を15～1440分に設定します。Sikiの **設定 → プラグイン** で siki-haiagaru-sync を有効化して再起動します。Sikiが起動している間、指定間隔で交換フォルダを確認します。スマホ側は**Siki PC版との定期同期（試験中）**から1・6・24時間を選びます。
 6. PC → スマホは siki-reading-history.v1.json、スマホ → PCは chmate-reading-history-日時.v1.json が交換フォルダに置かれます。プラグインはスマホから受け取った最新ファイルを receivedDirectory の chmate-received.v1.json に保存します。同期設定と同じフォルダにある siki_open.py を実行すると、受信済みの履歴一覧を表示します。
