@@ -21,6 +21,7 @@ class ExportTest(unittest.TestCase):
                     ("https://example.org/board/123/#9", "latest", 2),
                     ("https://private:password@example.org/thread/1", "credentials", 1),
                     ("https://127.0.0.1/thread/1", "local", 1),
+                    ("http://127.1/thread/1", "short local", 1),
                 ])
                 connection.commit()
             archive = root / "data.zip"

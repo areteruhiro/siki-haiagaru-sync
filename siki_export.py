@@ -36,7 +36,7 @@ def thread_url(raw: object) -> str | None:
             return None
     except ValueError:
         return None
-    if not DOMAIN.fullmatch(host) or host.endswith((".local", ".localhost", ".internal")):
+    if not DOMAIN.fullmatch(host) or not host.rsplit(".", 1)[-1][0].isalpha() or host.endswith((".local", ".localhost", ".internal")):
         return None
     try:
         ipaddress.ip_address(host)
