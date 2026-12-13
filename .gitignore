@@ -7,3 +7,5 @@ __pycache__/
 *.zip
 siki-reading-history.v1.json
 .siki-export-*.tmp
+
+sync-config.json

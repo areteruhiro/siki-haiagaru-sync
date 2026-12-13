@@ -1,0 +1,6 @@
+{
+  "name": "siki-haiagaru-sync",
+  "version": "1.0.0",
+  "description": "Siki and Haiagaru file-based history exchange",
+  "main": "index.js"
+}

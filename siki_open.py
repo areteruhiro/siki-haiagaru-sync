@@ -10,6 +10,19 @@ import unicodedata
 from siki_export import FORMAT, MAX_OUTPUT_BYTES, MAX_ROWS, thread_url
 
 
+def phone_files(directory):
+    rows = []
+    for path in directory.iterdir():
+        if path.is_symlink() or not path.is_file():
+            continue
+        match = re.fullmatch(r"chmate-reading-history-([0-9]{13})[.]v1[.]json", path.name)
+        if match:
+            rows.append((int(match.group(1)), path))
+        elif path.name == "chmate-reading-history.v1.json":
+            rows.append((path.stat().st_mtime_ns // 1_000_000, path))
+    return [path for _, path in sorted(rows, reverse=True)]
+
+
 def load_entries(path):
     with path.open("rb") as source:
         data = source.read(MAX_OUTPUT_BYTES + 1)
@@ -40,11 +53,21 @@ def main():
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description="ChMateの履歴から選んだスレをSikiで開きます。")
-    parser.add_argument("history", type=Path)
+    parser.add_argument("history", type=Path, nargs="?")
     parser.add_argument("--siki", type=Path, help="Siki本体の実行ファイル。省略するとURLを表示します。")
     args = parser.parse_args()
     try:
-        entries = load_entries(args.history)
+        history = args.history
+        if history is None:
+            config_path = Path(__file__).with_name("sync-config.json")
+            if not config_path.is_file() or config_path.is_symlink():
+                raise ValueError("履歴ファイルまたはsync-config.jsonを指定してください。")
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            folder = config.get("receivedDirectory")
+            if not isinstance(folder, str) or not folder:
+                raise ValueError("sync-config.jsonにreceivedDirectoryを設定してください。")
+            history = Path(folder) / "chmate-received.v1.json"
+        entries = load_entries(history)
         if not entries:
             print("履歴はありません。")
             return

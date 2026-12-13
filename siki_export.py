@@ -117,14 +117,16 @@ def reading_history(source: Path) -> list[dict]:
     return sorted(records.values(), key=lambda row: row["url"])
 
 
-def write_snapshot(directory: Path, entries: list[dict]) -> bool:
+def write_snapshot(directory: Path, entries: list[dict], *, filename: str = OUTPUT_NAME) -> bool:
+    if filename not in {OUTPUT_NAME, "chmate-received.v1.json"}:
+        raise ValueError("未対応の出力名です。")
     if not directory.is_dir():
         raise ValueError("既存の交換先フォルダを指定してください。")
     data = (json.dumps({"format": FORMAT, "version": VERSION, "entries": entries},
                        ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     if len(data) > MAX_OUTPUT_BYTES:
         raise ValueError("書き出しサイズが上限を超えています。")
-    target = directory / OUTPUT_NAME
+    target = directory / filename
     if target.is_symlink():
         raise ValueError("出力先にシンボリックリンクがあります。")
     if target.exists():

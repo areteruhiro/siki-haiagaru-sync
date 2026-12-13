@@ -1,8 +1,8 @@
 # SikiとChMateで閲覧履歴を相互に渡す（試験中）
 
-PCで見ていたスレをスマホで続けて開きたい人向けのツールです。Sikiの閲覧履歴から小さなファイルを作り、Haiagaruの設定でそのファイルを開くと、最近見た順にスレが並びます。読みたいスレをタップしてください。
+PC版SikiとChMateの閲覧履歴を、選択したフォルダ内のファイルで交換するツールです。手動交換と、両端末で間隔を設定する定期交換に対応します。PC側のプラグインはSiki起動中に動きます。
 
-**利用できる範囲**　PC ⇄ スマホの手動連携です。スマホからPCへ渡す手順は下の「スマホで読んだスレをPCで開く」を参照してください。引き継ぐのはスレのURL、タイトル、更新日時です。既読レス番号とお気に入りは対象外です。Sikiへのプラグイン登録は不要です。
+**同期するデータ**　スレURL、タイトル、最後に開いた時刻です。既読レス番号、レス本文、お気に入り、Cookie、ログイン情報は交換しません。お気に入りは既存のSync2chに対応しています。
 
 ## ★を付けたお気に入りも同期したい場合
 
@@ -16,10 +16,10 @@ SikiとChMateには標準でSync2ch連携があります。両アプリで共通
 
 ## 1. 必要なものをそろえる
 
-- **PC**　Windows、macOS、Linuxのいずれか。Siki 0.43系の標準バックアップで確認しています。
+- **PC**　Windows、macOS、Linuxのいずれか。Siki 0.43.14の標準バックアップで確認しています。
 - **Python 3.10以降**　PCで変換ツールを動かすために使います。インストール済みなら入れ直す必要はありません。[Python公式ダウンロード](https://www.python.org/downloads/)
 - **Androidスマホ**　「Siki PC版の閲覧履歴を開く（試験中）」を含むHaiagaru開発版が必要です。今回の変更を含む一般向けAPK・パッチはまだ配布していません。
-- **このツール**　このページ上部の緑色の **Code → Download ZIP** を押し、ダウンロードしたZIPを展開します。中の `siki_export.py` がツール本体です。リポジトリが非公開の間は、閲覧権限のあるGitHubアカウントが必要です。
+- **このツール**　このページ上部の緑色の **Code → Download ZIP** を押し、ダウンロードしたZIPを展開します。手動利用では siki_export.py と siki_open.py を使います。定期同期ではリポジトリ全体をSikiのプラグインフォルダへコピーします。リポジトリが非公開の間は、閲覧権限のあるGitHubアカウントが必要です。
 
 ## 2. Sikiで履歴の入ったバックアップを用意する
 
@@ -74,6 +74,19 @@ python3 siki_export.py "Siki-backup.zip" "exchange"
 直接Sikiを起動したい場合は、上のコマンド末尾に `--siki "Siki本体の実行ファイルのパス"` を追加します。Windowsはインストール先の `Siki.exe`、macOSはアプリ内の実行ファイル（例 `/Applications/Siki.app/Contents/MacOS/Siki`）、Linuxは使用中のSiki実行ファイルを指定します。選んだスレ1件をSikiの起動オプションで渡します。[Siki公式の起動オプション](https://sikiapp.net/startup/)
 
 PCから渡すファイルは **siki-reading-history.v1.json**、スマホから渡すファイルは **chmate-reading-history.v1.json** です。どちらも反対側の履歴を一覧で参照する方式です。閲覧履歴データベース全体の統合や、バックグラウンドの常時同期は行いません。
+
+## 定期同期を有効にする
+
+スマホ側の設定で共有フォルダを選び、Androidの定期ジョブを設定できます。PC側は、Siki起動中に動く公式のstartupプラグインを使います。SikiのプラグインAPIは互換性保証がないため、このプラグインはネットワークを使わず、ファイル交換の実行だけを担当します。プラグインは指定したPythonだけを起動し、引数は配列で渡します。シェルは使いません。[Siki公式プラグイン仕様](https://sikiapp.net/plugin-development/)
+
+1. Sikiで **Tools → Home Path** を開きます。そのプロファイルの `plugins` フォルダに、このリポジトリを `siki-haiagaru-sync` というフォルダ名で展開します。
+2. `sync-config.example.json` をコピーし、同じ場所に `sync-config.json` として保存します。配布済みツールを直接更新するときに自分の設定が消えないよう、この名前はGitで管理していません。
+3. `backupDirectory` をSikiの設定バックアップZIPの保存先、`exchangeDirectory` をPCとスマホで共有するフォルダ、`receivedDirectory` をPCでスマホから受け取るファイルの保存先に変更します。MEGAを使う場合、`exchangeDirectory` にはMEGAデスクトップの同期フォルダ内に作った専用フォルダを指定します。スマホのHaiagaru設定でも**同じ場所**を選びます。PC側の `receivedDirectory` は共有フォルダ外に置くと、スマホへ再送する履歴とPCで受け取った履歴を分けられます。
+4. Pythonが見つからない環境では `pythonExecutable` にPython実行ファイルを指定します。Windowsは `py` と `["-3", "-I"]`、macOS/Linuxは `python3` と `["-I"]` が標準例です。
+5. `intervalMinutes` を15～1440分に設定します。Sikiの **設定 → プラグイン** で siki-haiagaru-sync を有効化して再起動します。Sikiが起動している間、指定間隔で交換フォルダを確認します。スマホ側は**Siki PC版との定期同期（試験中）**から1・6・24時間を選びます。
+6. PC → スマホは siki-reading-history.v1.json、スマホ → PCは chmate-reading-history-日時.v1.json が交換フォルダに置かれます。プラグインはスマホから受け取った最新ファイルを receivedDirectory の chmate-received.v1.json に保存します。同期設定と同じフォルダにある siki_open.py を実行すると、受信済みの履歴一覧を表示します。
+
+初回にフォルダへのアクセス権を許可し、両側の定期処理が実行されてからファイルが揃います。AndroidはOSの省電力制御により実行時刻が前後します。PC側のプラグインはSikiが終了している間は動作しません。Sikiの更新でプラグインAPIに変更があれば、プラグインの更新後に再起動してください。
 
 ## 次回、新しく読んだスレを反映するには
 
