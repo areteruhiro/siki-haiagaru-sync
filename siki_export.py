@@ -24,7 +24,7 @@ MAX_ROWS = 10_000
 MAX_MEMBERS = 4096
 MAX_DIRECTORY_BYTES = 1024 * 1024
 ZIP_END = struct.Struct("<4s4H2IH")
-DOMAIN = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+\Z")
+DOMAIN = re.compile(r"(?i)(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])\Z")
 
 
 def thread_url(raw: object) -> str | None:

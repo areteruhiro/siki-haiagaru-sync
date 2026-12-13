@@ -19,7 +19,7 @@ SikiとChMateには標準でSync2ch連携があります。両アプリで共通
 - **PC**　Windows、macOS、Linuxのいずれか。Siki 0.43.14の標準バックアップで確認しています。
 - **Python 3.10以降**　PCで変換ツールを動かすために使います。インストール済みなら入れ直す必要はありません。[Python公式ダウンロード](https://www.python.org/downloads/)
 - **Androidスマホ**　「Siki PC版の閲覧履歴を開く（試験中）」を含むHaiagaru開発版が必要です。今回の変更を含む一般向けAPK・パッチはまだ配布していません。
-- **このツール**　このページ上部の緑色の **Code → Download ZIP** を押し、ダウンロードしたZIPを展開します。手動利用では siki_export.py と siki_open.py を使います。定期同期ではリポジトリ全体をSikiのプラグインフォルダへコピーします。リポジトリが非公開の間は、閲覧権限のあるGitHubアカウントが必要です。
+- **このツール**　このページ上部の緑色の **Code → Download ZIP** を押し、ダウンロードしたZIPを展開します。手動利用では siki_export.py と siki_open.py を使います。定期同期ではリポジトリ全体をSikiのプラグインフォルダへコピーします。
 
 ## 2. Sikiで履歴の入ったバックアップを用意する
 
@@ -79,7 +79,7 @@ PCから渡すファイルは **siki-reading-history.v1.json**、スマホから
 
 スマホ側の設定で共有フォルダを選び、Androidの定期ジョブを設定できます。PC側は、Siki起動中に動く公式のstartupプラグインを使います。SikiのプラグインAPIは互換性保証がないため、このプラグインはネットワークを使わず、ファイル交換の実行だけを担当します。プラグインは指定したPythonだけを起動し、引数は配列で渡します。シェルは使いません。[Siki公式プラグイン仕様](https://sikiapp.net/plugin-development/)
 
-1. Sikiで **Tools → Home Path** を開きます。そのプロファイルの `plugins` フォルダに、このリポジトリを `siki-haiagaru-sync` というフォルダ名で展開します。
+1. Sikiで **Tools → Home Path** を開きます。そのプロファイルの `plugins` フォルダに、このリポジトリのファイルを `siki-haiagaru-sync` というフォルダ名で展開します。Windowsでは、ZIP内のフォルダではなく、その中にあるファイル一式をコピーします。
 2. `sync-config.example.json` をコピーし、同じ場所に `sync-config.json` として保存します。配布済みツールを直接更新するときに自分の設定が消えないよう、この名前はGitで管理していません。
 3. `backupDirectory` をSikiの設定バックアップZIPの保存先、`exchangeDirectory` をPCとスマホで共有するフォルダ、`receivedDirectory` をPCでスマホから受け取るファイルの保存先に変更します。MEGAを使う場合、`exchangeDirectory` にはMEGAデスクトップの同期フォルダ内に作った専用フォルダを指定します。スマホのHaiagaru設定でも**同じ場所**を選びます。PC側の `receivedDirectory` は共有フォルダ外に置くと、スマホへ再送する履歴とPCで受け取った履歴を分けられます。
 4. Pythonが見つからない環境では `pythonExecutable` にPython実行ファイルを指定します。Windowsは `py` と `["-3", "-I"]`、macOS/Linuxは `python3` と `["-I"]` が標準例です。
