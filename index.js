@@ -1,18 +1,30 @@
 module.exports.type = 'startup'
 module.exports.meta = {
   name: 'siki-haiagaru-sync',
-  description: 'ユーザーが指定した交換フォルダを一定間隔で確認します',
-  version: '1.0.0',
+  description: 'SikiとChMateの閲覧履歴・お気に入り・既読位置をMEGAで同期します',
+  version: '1.2.0-beta.1',
   needVersion: '0.43.14'
 }
 
 const fs = require('fs')
 const path = require('path')
 const { execFile } = require('child_process')
+const { pathToFileURL } = require('url')
 
+// -I omits the script directory. Add only the installed plugin directory.
+function pythonScript(directory, script) {
+  return ['-c', 'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); filename = sys.argv.pop(1); sys.argv[0] = filename; runpy.run_path(filename, run_name="__main__")', directory, script]
+}
+
+const SESSION_FILE = '.siki-haiagaru-mega-session.v1.enc'
 let timer
 let active = false
 let running = false
+let megaStorage
+let loginWindow
+let loginPromptOpened = false
+let pluginConfig
+let megaRuntime
 
 function readConfig(directory) {
   const file = path.join(directory, 'sync-config.json')
@@ -22,21 +34,33 @@ function readConfig(directory) {
   }
 
   const config = JSON.parse(fs.readFileSync(file, 'utf8'))
-  const backupDirectory = requiredDirectory(config.backupDirectory)
+  const backupDirectory = config.megaDirect === true ? null : requiredDirectory(config.backupDirectory)
   const exchangeDirectory = requiredDirectory(config.exchangeDirectory)
-  const receivedDirectory = requiredDirectory(config.receivedDirectory)
+  const receivedDirectory = config.megaDirect === true ? null : requiredDirectory(config.receivedDirectory)
+  const profileDirectory = config.profileDirectory
+    ? requiredDirectory(config.profileDirectory)
+    : path.resolve(directory, '..', '..')
   const minutes = config.intervalMinutes
 
-  if (!Number.isInteger(minutes) || minutes < 15 || minutes > 1440) {
-    throw new Error('intervalMinutes must be from 15 through 1440')
+  if (!Number.isInteger(minutes) || minutes < 5 || minutes > 1440) {
+    throw new Error('intervalMinutes must be from 5 through 1440')
   }
   if (exchangeDirectory === receivedDirectory) {
     throw new Error('receivedDirectory must be a separate existing folder')
+  }
+  if (config.megaDirect === true && !fs.existsSync(path.join(profileDirectory, 'pastlog.sqlite'))) {
+    throw new Error('profileDirectory must contain the active Siki pastlog.sqlite')
   }
   if (typeof config.pythonExecutable !== 'string' ||
       config.pythonExecutable.length < 1 || config.pythonExecutable.length > 1024 ||
       !/[\\/](python3?|python\.exe|python3\.exe|py\.exe)$|^(python3?|python|py)$/i.test(config.pythonExecutable)) {
     throw new Error('pythonExecutable must be an executable path')
+  }
+  if (config.megaDirect !== undefined && typeof config.megaDirect !== 'boolean') {
+    throw new Error('megaDirect must be a boolean')
+  }
+  if (config.megaDirect !== true && !backupDirectory) {
+    throw new Error('backupDirectory is required when megaDirect is disabled')
   }
 
   const args = config.pythonArgs === undefined ? ['-I'] : config.pythonArgs
@@ -48,11 +72,13 @@ function readConfig(directory) {
 
   return {
     backupDirectory,
+    profileDirectory,
     exchangeDirectory,
     receivedDirectory,
     minutes,
     pythonExecutable: config.pythonExecutable,
-    pythonArgs: args
+    pythonArgs: args,
+    megaDirect: config.megaDirect === true
   }
 }
 
@@ -67,12 +93,9 @@ function requiredDirectory(value) {
   return resolved
 }
 
-function runSync(directory, config) {
-  if (!active || running) return
-  running = true
+function runPythonOnce(directory, config) {
   const script = path.join(directory, 'siki_periodic.py')
-  const args = config.pythonArgs.concat([
-    script,
+  const args = config.pythonArgs.concat(pythonScript(directory, script), [
     config.backupDirectory,
     config.exchangeDirectory,
     config.receivedDirectory,
@@ -80,35 +103,333 @@ function runSync(directory, config) {
     '--once'
   ])
 
-  execFile(config.pythonExecutable, args, {
-    cwd: directory,
-    shell: false,
-    windowsHide: true,
-    timeout: 120000,
-    maxBuffer: 256 * 1024
-  }, error => {
-    running = false
-    if (error && active) console.error('[siki-haiagaru-sync] Sync check failed')
+  return new Promise((resolve, reject) => {
+    execFile(config.pythonExecutable, args, {
+      cwd: directory,
+      shell: false,
+      windowsHide: true,
+      timeout: 120000,
+      maxBuffer: 256 * 1024
+    }, error => error ? reject(error) : resolve())
   })
 }
 
-module.exports.mainScript = async (_settings, tools) => {
+function runProfileSync(directory, config, incomingFile) {
+  const script = path.join(directory, 'siki_profile_sync.py')
+  const args = config.pythonArgs.concat(pythonScript(directory, script), [config.profileDirectory,
+    config.exchangeDirectory, ...incomingFile])
+  return new Promise((resolve, reject) => {
+    execFile(config.pythonExecutable, args, {
+      cwd: directory,
+      shell: false,
+      windowsHide: true,
+      timeout: 120000,
+      maxBuffer: 256 * 1024
+    }, error => error ? reject(error) : resolve())
+  })
+}
+
+function wait(milliseconds) {
+  return new Promise(resolve => setTimeout(resolve, milliseconds))
+}
+
+async function importPendingFavorites(directory, electron) {
+  if (!electron || !electron.BrowserWindow) return
+  const file = path.join(pluginConfig.exchangeDirectory, 'siki-pending-bookmarks.v2.json')
+  let rows
+  try {
+    const stat = fs.lstatSync(file)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 2 * 1024 * 1024) return
+    rows = JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch (_error) { return }
+  if (!Array.isArray(rows) || rows.length > 10000) return
+
+  // Siki 0.43.14 exposes its own favorites command to renderer windows. Add only
+  // missing favorites so existing folders and local classifications stay intact.
+  for (const row of rows) {
+    if (!active || typeof row.url !== 'string' || row.url.length > 2048 ||
+        !Number.isInteger(row.bookmarkStar) || row.bookmarkStar < 1 || row.bookmarkStar > 5) continue
+    const window = electron.BrowserWindow.getAllWindows()
+      .find(candidate => candidate !== loginWindow && !candidate.isDestroyed() && !candidate.webContents.isLoading() &&
+        candidate.webContents.getURL().startsWith('file:') &&
+        !candidate.webContents.getURL().startsWith(pathToFileURL(directory + path.sep).href))
+    if (!window) return
+    try {
+      window.webContents.send('renderExecCommand', `favorites:add.star${row.bookmarkStar}`, row.url, 1)
+    } catch (_error) { return }
+    await wait(5)
+  }
+}
+
+function logFailure(message) {
+  console.error(`[siki-haiagaru-sync] ${message}`)
+}
+
+function isExpiredMegaSession(error) {
+  const message = error && typeof error.message === 'string' ? error.message : ''
+  return /ESID\s*\(-15\)|invalid or expired user session/i.test(message)
+}
+
+async function runSync(directory, config) {
+  if (!active || running) return
+  running = true
+  try {
+    if (config.megaDirect) {
+      if (!megaStorage) return
+      const storage = megaRuntime.Storage.fromJSON({ ...megaStorage, options: { ...megaStorage.options, keepalive: false } })
+      const { syncMegaSnapshot } = require('./mega-transport')
+      try {
+        await syncMegaSnapshot(storage, config, async incoming => {
+          await runProfileSync(directory, config, incoming)
+          await importPendingFavorites(directory, megaRuntime.electron)
+        })
+      } finally {
+        storage.api.close()
+      }
+    } else {
+      await runPythonOnce(directory, config)
+    }
+  } catch (error) {
+    if (config.megaDirect && isExpiredMegaSession(error) && megaRuntime) {
+      megaStorage = null
+      try { fs.unlinkSync(sessionPath(directory)) } catch (_ignored) {}
+      loginPromptOpened = false
+      void openLoginWindow(megaRuntime.electron, megaRuntime.electron.safeStorage,
+        sessionPath(directory), config, directory).catch(() => {
+        logFailure('MEGA再ログイン画面を開けませんでした。Sikiを再起動してください。')
+      })
+      return
+    }
+    logFailure(config.megaDirect ? 'MEGA同期に失敗しました。設定・接続・Sikiログを確認してください。' : 'ローカル同期に失敗しました。設定とSikiログを確認してください。')
+  } finally {
+    running = false
+  }
+}
+
+function safeStorageCanPersist(safeStorage) {
+  try {
+    if (!safeStorage || !safeStorage.isEncryptionAvailable()) return false
+    const backend = typeof safeStorage.getSelectedStorageBackend === 'function'
+      ? safeStorage.getSelectedStorageBackend()
+      : ''
+    if (backend === 'basic_text') return false
+    if (process.platform === 'linux' && !backend) return false
+    return true
+  } catch (_error) {
+    return false
+  }
+}
+
+function sessionPath(directory) {
+  return path.join(directory, SESSION_FILE)
+}
+
+function loadSession(safeStorage, file) {
+  if (!fs.existsSync(file)) return null
+  const metadata = fs.lstatSync(file)
+  if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > 96 * 1024) {
+    throw new Error('Stored MEGA session file is not safe')
+  }
+  const envelope = fs.readFileSync(file, 'utf8')
+  if (!envelope.startsWith('SikiHaiagaruMegaSession:1\n')) {
+    throw new Error('Stored MEGA session format is not supported')
+  }
+  const ciphertext = Buffer.from(envelope.slice('SikiHaiagaruMegaSession:1\n'.length).trim(), 'base64')
+  if (!ciphertext.length || ciphertext.length > 64 * 1024) throw new Error('Stored MEGA session is invalid')
+  const session = JSON.parse(safeStorage.decryptString(ciphertext))
+  if (!session || typeof session !== 'object' || typeof session.sid !== 'string' || typeof session.key !== 'string') {
+    throw new Error('Stored MEGA session is invalid')
+  }
+  if (session.options && typeof session.options === 'object') {
+    delete session.options.email
+    delete session.options.password
+    delete session.options.secondFactorCode
+  }
+  return session
+}
+
+function saveSession(safeStorage, file, storage) {
+  if (fs.existsSync(file)) {
+    const metadata = fs.lstatSync(file)
+    if (!metadata.isFile() || metadata.isSymbolicLink()) throw new Error('Stored MEGA session path is not a regular file')
+  }
+  const session = storage.toJSON()
+  session.options = Object.assign({}, session.options)
+  delete session.options.email
+  delete session.options.password
+  delete session.options.secondFactorCode
+  const ciphertext = safeStorage.encryptString(JSON.stringify(session))
+  const body = `SikiHaiagaruMegaSession:1\n${Buffer.from(ciphertext).toString('base64')}\n`
+  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
+  fs.writeFileSync(temporary, body, { flag: 'wx', mode: 0o600 })
+  try {
+    fs.renameSync(temporary, file)
+  } finally {
+    try { fs.unlinkSync(temporary) } catch (_error) {}
+  }
+}
+
+async function openLoginWindow(electron, safeStorage, file, config, directory) {
+  if (loginPromptOpened || !active) return
+  loginPromptOpened = true
+  await electron.app.whenReady()
+  if (!active) return
+
+  const win = new electron.BrowserWindow({
+    width: 460,
+    height: 620,
+    minWidth: 420,
+    minHeight: 560,
+    resizable: true,
+    show: false,
+    autoHideMenuBar: true,
+    title: 'Siki・ChMate MEGA同期',
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      spellcheck: false,
+      devTools: false,
+      partition: `siki-haiagaru-mega-login-${Date.now()}-${Math.random().toString(16).slice(2)}`
+    }
+  })
+  loginWindow = win
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  win.webContents.on('will-navigate', event => event.preventDefault())
+  win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show() })
+  win.on('closed', () => { if (loginWindow === win) loginWindow = null })
+  await win.loadFile(path.join(__dirname, 'mega-login.html'))
+
+  const encrypted = safeStorageCanPersist(safeStorage)
+  const persistMessage = encrypted
+    ? 'パスワードは保存しません。暗号化したMEGAセッションだけをこのPCに保存します。'
+    : 'OSの安全な資格情報ストアが使えないため、ログイン状態は再起動後に保持されません。'
+  await setLoginStatus(win, persistMessage)
+
+  let polling = false
+  const poll = setInterval(async () => {
+    if (!active || win.isDestroyed() || polling) return
+    polling = true
+    try {
+      const request = await win.webContents.executeJavaScript(
+        '(() => { const value = window.__sikiMegaCredentials || null; window.__sikiMegaCredentials = null; return value; })()', true)
+      if (!request) return
+      const email = typeof request.email === 'string' ? request.email.trim().slice(0, 320) : ''
+      const password = typeof request.password === 'string' ? request.password.slice(0, 1024) : ''
+      const secondFactorCode = typeof request.secondFactorCode === 'string' ? request.secondFactorCode.trim().slice(0, 32) : ''
+      if (!email || !password) {
+        await setLoginStatus(win, 'メールアドレスとパスワードを入力してください。', true)
+        return
+      }
+
+      try {
+        await setLoginStatus(win, 'MEGAへログインしています…')
+        const { Storage } = megaRuntime
+        const storage = new Storage({
+          email,
+          password,
+          secondFactorCode: secondFactorCode || undefined,
+          userAgent: 'Siki-Haiagaru-Sync/1.2.0-beta.1',
+          keepalive: false,
+          autoload: false
+        })
+        await storage.ready
+        if (storage.options && typeof storage.options === 'object') {
+          delete storage.options.email
+          delete storage.options.password
+          delete storage.options.secondFactorCode
+        }
+        if (!active) {
+          storage.api.close()
+          return
+        }
+        megaStorage = storage.toJSON()
+        storage.api.close()
+        if (safeStorageCanPersist(safeStorage)) {
+          saveSession(safeStorage, file, storage)
+          await setLoginStatus(win, 'ログインしました。同期を開始します。')
+        } else {
+          await setLoginStatus(win, 'ログインしました。今回は同期できますが、次回起動時に再ログインが必要です。')
+        }
+        request.email = ''
+        request.password = ''
+        request.secondFactorCode = ''
+        setTimeout(() => {
+          if (!win.isDestroyed()) win.close()
+          if (active) void runSync(directory, config)
+        }, 900)
+      } catch (_error) {
+        request.email = ''
+        request.password = ''
+        request.secondFactorCode = ''
+        await setLoginStatus(win, 'ログインできませんでした。入力内容、2段階認証コード、通信状態を確認してください。', true)
+      }
+    } catch (_error) {
+      // A closed or reloaded login window must not affect Siki.
+    } finally {
+      polling = false
+    }
+  }, 250)
+  win.on('closed', () => clearInterval(poll))
+}
+
+function setLoginStatus(win, message, isError = false) {
+  if (!win || win.isDestroyed()) return Promise.resolve()
+  const encoded = JSON.stringify({ message, isError })
+  return win.webContents.executeJavaScript(`window.setSikiMegaStatus(${encoded})`, true).catch(() => {})
+}
+
+async function initializeDirectMega(directory, config) {
+  try {
+    const electron = require('electron')
+    const Storage = require('megajs').Storage
+    if (!electron || !electron.BrowserWindow || !electron.safeStorage || typeof Storage !== 'function') {
+      throw new Error('Required Siki runtime APIs are unavailable')
+    }
+    megaRuntime = { electron, Storage }
+    const file = sessionPath(directory)
+    try {
+      const stored = loadSession(electron.safeStorage, file)
+      if (stored) {
+        megaStorage = stored
+        if (active) void runSync(directory, config)
+        return
+      }
+    } catch (_error) {
+      try { fs.unlinkSync(file) } catch (_ignored) {}
+    }
+    await openLoginWindow(electron, electron.safeStorage, file, config, directory)
+  } catch (_error) {
+    logFailure('MEGAログイン機能を初期化できませんでした。プラグイン依存関係とSikiのバージョンを確認してください。')
+  }
+}
+
+module.exports.mainScript = async (_settings, _tools) => {
   const directory = __dirname
   try {
-    const config = readConfig(directory)
+    pluginConfig = readConfig(directory)
     active = true
-    runSync(directory, config)
-    timer = setInterval(() => runSync(directory, config), config.minutes * 60 * 1000)
     process.once('exit', () => {
       active = false
       if (timer) clearInterval(timer)
+      if (loginWindow && !loginWindow.isDestroyed()) loginWindow.close()
     })
+    timer = setInterval(() => { void runSync(directory, pluginConfig) }, pluginConfig.minutes * 60 * 1000)
+    if (pluginConfig.megaDirect) {
+      // Do not hold Siki's startup while the user signs in or the network is contacted.
+      void initializeDirectMega(directory, pluginConfig)
+    } else {
+      void runSync(directory, pluginConfig)
+    }
   } catch (_error) {
-    console.error('[siki-haiagaru-sync] Configure sync-config.json to start')
+    logFailure('sync-config.jsonを読み込めません。READMEの設定手順を確認してください。')
   }
 }
 
 module.exports.stop = () => {
   active = false
   if (timer) clearInterval(timer)
+  if (loginWindow && !loginWindow.isDestroyed()) loginWindow.close()
+  loginWindow = null
+  megaStorage = null
 }

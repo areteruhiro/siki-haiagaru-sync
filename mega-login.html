@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; form-action 'none'; base-uri 'none';">
+  <title>Siki・ChMate MEGA同期</title>
+  <link rel="stylesheet" href="mega-login.css">
+  <script src="mega-login.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>MEGAにログイン</h1>
+    <p>ChMateと同じMEGAアカウントを入力してください。入力内容はプラグイン設定やログに記録しません。</p>
+    <form id="login-form" autocomplete="off">
+      <label for="email">メールアドレス</label>
+      <input id="email" name="username" type="email" autocomplete="username" maxlength="320" required autofocus>
+
+      <label for="password">パスワード</label>
+      <input id="password" name="password" type="password" autocomplete="new-password" maxlength="1024" required>
+
+      <label for="two-factor">2段階認証コード（設定している場合）</label>
+      <input id="two-factor" name="one-time-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32">
+
+      <button id="login-button" type="submit">ログインして同期</button>
+    </form>
+    <p id="status" role="status" aria-live="polite">ログイン情報はこのPC内でMEGAへ送信されます。</p>
+    <aside>保存するのは暗号化したMEGAセッションのみです。パスワードは保存しません。ローカルの同期データにはスレURL・タイトル・最終閲覧時刻が含まれます。</aside>
+  </main>
+</body>
+</html>

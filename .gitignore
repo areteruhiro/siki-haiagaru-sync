@@ -5,7 +5,15 @@ __pycache__/
 *.sqlite-shm
 *.db
 *.zip
+node_modules/
 siki-reading-history.v1.json
 .siki-export-*.tmp
+.siki-haiagaru-mega-session.v1.enc
+.siki-haiagaru-sync-state.json
+*.tmp
 
 sync-config.json
+
+/siki-sync-*.v2.json
+/siki-pending-bookmarks.v2.json
+/chmate-received.v1.json

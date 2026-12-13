@@ -1,0 +1,400 @@
+"""Merge a bounded Siki/ChMate sync snapshot into the active Siki profile."""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+from siki_export import DOMAIN, MAX_OUTPUT_BYTES, MAX_ROWS, thread_url
+
+FORMAT = "siki-haiagaru-sync"
+VERSION = 2
+MAX_INPUT_BYTES = 8 * 1024 * 1024
+OUTPUT_NAME = "siki-sync-data.v2.json"
+PENDING_BOOKMARKS = "siki-pending-bookmarks.v2.json"
+THREAD_PATH = re.compile(r"^/(test|bbs)/read\.cgi/([A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)/([0-9]{1,18})(?:/[0-9]+)?/?$")
+
+
+def integer(value, minimum=0, maximum=253402300799999):
+    return value if type(value) is int and minimum <= value <= maximum else None
+
+
+def canonical_thread_url(raw: object) -> str | None:
+    url = thread_url(raw)
+    if not url:
+        return None
+    parts = urlsplit(url)
+    match = THREAD_PATH.fullmatch(parts.path)
+    if not match:
+        return None
+    if (match[1] == "test") != ("/" not in match[2]):
+        return None
+    host = parts.hostname
+    if host.endswith(".5ch.net"):
+        host = host[:-4] + ".io"
+    return parts._replace(scheme="https" if host.endswith(".5ch.io") else parts.scheme, netloc=host,
+                          path=f"/{match[1]}/read.cgi/{match[2]}/{int(match[3])}/").geturl()
+
+
+def normalize_document(raw: bytes) -> dict:
+    if not raw or len(raw) > MAX_INPUT_BYTES:
+        raise ValueError("sync file size is outside the allowed range")
+    doc = json.loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("sync file format is invalid")
+    if doc.get("format") == FORMAT and doc.get("version") == VERSION:
+        rows = doc.get("threads")
+        if not isinstance(rows, list) or len(rows) > MAX_ROWS:
+            raise ValueError("sync rows are invalid")
+    elif doc.get("format") == "siki-haiagaru-reading-history" and doc.get("version") == 1:
+        legacy = doc.get("entries")
+        if not isinstance(legacy, list) or len(legacy) > MAX_ROWS:
+            raise ValueError("legacy history rows are invalid")
+        rows = [{"url": e.get("url"), "title": e.get("title", ""),
+                 "lastOpenedAtMs": e.get("updatedAtMs", 0), "bookmarkStar": 0,
+                 "readCount": -1, "positionUpdatedAtMs": 0}
+                for e in legacy if isinstance(e, dict)]
+    else:
+        raise ValueError("sync format is not supported")
+
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        url = canonical_thread_url(row.get("url"))
+        if not url:
+            continue
+        title = row.get("title", "")
+        if not isinstance(title, str):
+            title = ""
+        title = re.sub(r"[\x00-\x1f\x7f]", " ", title).strip()[:512]
+        opened = integer(row.get("lastOpenedAtMs")) or 0
+        star = integer(row.get("bookmarkStar"), 0, 5)
+        read_count = integer(row.get("readCount"), -1, 2_147_483_647)
+        position_at = integer(row.get("positionUpdatedAtMs")) or 0
+        candidate = {"url": url, "title": title, "lastOpenedAtMs": opened,
+                     "bookmarkStar": star or 0, "readCount": read_count if read_count is not None else -1,
+                     "positionUpdatedAtMs": position_at}
+        result[url] = merge_row(result.get(url), candidate)
+    return {"format": FORMAT, "version": VERSION, "createdAtMs": integer(doc.get("createdAtMs")) or 0,
+            "threads": sorted(result.values(), key=lambda row: row["url"])}
+
+
+def merge_row(a: dict | None, b: dict) -> dict:
+    if a is None:
+        return dict(b)
+    result = dict(a)
+    if b["lastOpenedAtMs"] > a["lastOpenedAtMs"]:
+        result["lastOpenedAtMs"] = b["lastOpenedAtMs"]
+        if b["title"]:
+            result["title"] = b["title"]
+    elif not result["title"] and b["title"]:
+        result["title"] = b["title"]
+    # Favorite state is additive: an automatic sync never removes local favorites.
+    result["bookmarkStar"] = max(a["bookmarkStar"], b["bookmarkStar"])
+    if b["readCount"] >= 0 and (a["readCount"] < 0 or b["positionUpdatedAtMs"] > a["positionUpdatedAtMs"]):
+        result["readCount"] = b["readCount"]
+        result["positionUpdatedAtMs"] = b["positionUpdatedAtMs"]
+    elif b["positionUpdatedAtMs"] == a["positionUpdatedAtMs"] and b["readCount"] >= 0:
+        result["readCount"] = max(a["readCount"], b["readCount"])
+    return result
+
+
+def merge_documents(*documents: dict) -> dict:
+    rows = {}
+    for doc in documents:
+        for row in doc.get("threads", []):
+            rows[row["url"]] = merge_row(rows.get(row["url"]), row)
+    return {"format": FORMAT, "version": VERSION, "createdAtMs": max(
+        [doc.get("createdAtMs", 0) for doc in documents] + [0]),
+        "threads": sorted(rows.values(), key=lambda row: row["url"])}
+
+
+def encode_document(doc: dict) -> bytes:
+    normalized = normalize_document(json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode())
+    normalized["createdAtMs"] = __import__("time").time_ns() // 1_000_000
+    data = (json.dumps(normalized, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(data) > MAX_OUTPUT_BYTES:
+        raise ValueError("sync file size exceeds the limit")
+    return data
+
+
+def safe_write(path: Path, data: bytes) -> None:
+    if path.is_symlink():
+        raise ValueError("refusing to replace a symbolic link")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".siki-sync-", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def bookmark_docs(profile: Path) -> list[dict]:
+    file = profile / "bookmark.db"
+    if not file.is_file() or file.is_symlink() or file.stat().st_size > MAX_INPUT_BYTES:
+        return []
+    rows = []
+    with file.open("r", encoding="utf-8") as stream:
+        for line in stream:
+            if len(rows) >= MAX_ROWS:
+                break
+            try:
+                row = json.loads(line)
+            except (json.JSONDecodeError, RecursionError):
+                continue
+            if not isinstance(row, dict) or row.get("type") != "thread":
+                continue
+            url = canonical_thread_url(row.get("location"))
+            if not url:
+                continue
+            star = integer(row.get("star"), 0, 5) or 0
+            if not star:
+                continue
+            rows.append({"url": url, "title": str(row.get("title") or row.get("original") or "")[:512],
+                         "lastOpenedAtMs": 0, "bookmarkStar": star,
+                         "readCount": -1, "positionUpdatedAtMs": 0})
+    return rows
+
+
+def read_profile(profile: Path) -> dict:
+    rows: dict[str, dict] = {}
+    past = profile / "pastlog.sqlite"
+    if past.is_file() and not past.is_symlink() and past.stat().st_size <= 64 * 1024 * 1024:
+        with closing(sqlite3.connect(past.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.execute("PRAGMA query_only=ON")
+            columns = {r[1] for r in db.execute("PRAGMA table_info(past_entries)")}
+            if {"location", "title", "updatedAt"}.issubset(columns):
+                query = "SELECT location,title,updatedAt," + ("readpos" if "readpos" in columns else "NULL") + " FROM past_entries ORDER BY updatedAt DESC LIMIT ?"
+                for url0, title, updated, readpos in db.execute(query, (MAX_ROWS,)):
+                    url = canonical_thread_url(url0)
+                    if not url:
+                        continue
+                    updated = integer(updated) or 0
+                    count = integer(readpos, 0, 2_147_483_647)
+                    rows[url] = {"url": url, "title": str(title or "")[:512],
+                                 "lastOpenedAtMs": updated, "bookmarkStar": 0,
+                                 "readCount": count if count is not None else -1,
+                                 "positionUpdatedAtMs": updated if count is not None else 0}
+    reads = profile / "threadread.sqlite"
+    if reads.is_file() and not reads.is_symlink() and reads.stat().st_size <= 64 * 1024 * 1024:
+        with closing(sqlite3.connect(reads.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.execute("PRAGMA query_only=ON")
+            try:
+                read_columns = {r[1] for r in db.execute("PRAGMA table_info(thread_reads)")}
+                position_column = "position_updated_at" if "position_updated_at" in read_columns else "updatedAt"
+                for url0, title, cr, opened, updated in db.execute(
+                        f"SELECT r.url,r.title,t.cr,r.updatedAt,COALESCE(NULLIF(t.{position_column},0),t.updatedAt) FROM recently_reads r "
+                        "LEFT JOIN thread_reads t USING(site,board,threadkey) WHERE r.url IS NOT NULL "
+                        "ORDER BY r.updatedAt DESC LIMIT ?", (MAX_ROWS,)):
+                    url = canonical_thread_url(url0)
+                    if not url:
+                        continue
+                    updated = integer(updated) or 0
+                    count = integer(cr, 0, 2_147_483_647)
+                    candidate = {"url": url, "title": str(title or "")[:512],
+                                 "lastOpenedAtMs": integer(opened) or 0, "bookmarkStar": 0,
+                                 "readCount": count if count is not None else -1,
+                                 "positionUpdatedAtMs": updated if count is not None else 0}
+                    rows[url] = merge_row(rows.get(url), candidate)
+            except sqlite3.Error:
+                pass
+    for row in bookmark_docs(profile):
+        rows[row["url"]] = merge_row(rows.get(row["url"]), row)
+    return {"format": FORMAT, "version": VERSION,
+            "createdAtMs": __import__("time").time_ns() // 1_000_000,
+            "threads": sorted(rows.values(), key=lambda row: row["url"])}
+
+
+def parse_thread(url: str):
+    try:
+        parts = urlsplit(url)
+        match = THREAD_PATH.fullmatch(parts.path)
+        if parts.hostname and DOMAIN.fullmatch(parts.hostname) and match:
+            host = parts.hostname.lower()
+            if host.endswith((".5ch.io", ".5ch.net")):
+                site = "5ch.net"
+            elif host in {"bbs.eddibb.cc", "eddibb.cc", "jbbs.shitaraba.net", "b.2ch2.net", "v.2ch2.net", "kenmo.org"}:
+                site = {"bbs.eddibb.cc": "eddibb.cc", "jbbs.shitaraba.net": "shitaraba.net",
+                        "b.2ch2.net": "2ch2.net", "v.2ch2.net": "2ch2.net"}.get(host, host)
+            else:
+                return None
+            return site, match[2].replace("/", "."), match[3]
+    except ValueError:
+        pass
+    return None
+
+
+def apply_history_and_positions(profile: Path, incoming: dict) -> int:
+    imports = [row for row in incoming["threads"] if row["lastOpenedAtMs"] > 0 or row["readCount"] >= 0]
+    if not imports:
+        return 0
+    applied = 0
+    resolved_keys: dict[str, tuple[str, str, str]] = {}
+    past = profile / "pastlog.sqlite"
+    if not past.is_file() or past.is_symlink():
+        raise ValueError("Siki pastlog database is unavailable")
+    with closing(sqlite3.connect(past, timeout=10)) as db:
+        db.execute("PRAGMA busy_timeout=10000")
+        db.execute("PRAGMA trusted_schema=OFF")
+        columns = {r[1] for r in db.execute("PRAGMA table_info(past_entries)")}
+        if not {"site", "board", "threadkey", "location", "title", "updatedAt"}.issubset(columns):
+            raise ValueError("unsupported Siki pastlog schema")
+        has_readpos = "readpos" in columns
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for row in imports:
+                key = parse_thread(row["url"])
+                if not key:
+                    continue
+                site, board, threadkey = key
+                existing = db.execute("SELECT site,board,threadkey,updatedAt FROM past_entries WHERE location IN (?,?,?) LIMIT 1",
+                                      (row["url"], row["url"].replace("https://", "http://", 1),
+                                       row["url"].replace(".5ch.io/", ".5ch.net/", 1))).fetchone()
+                if existing:
+                    site, board, threadkey, old_updated = existing
+                resolved_keys[row["url"]] = (site, board, threadkey)
+                updated = max(row["lastOpenedAtMs"], 1)
+                if has_readpos and row["readCount"] >= 0:
+                    db.execute("INSERT INTO past_entries(site,board,threadkey,title,location,readpos,updatedAt) "
+                               "VALUES(?,?,?,?,?,?,?) ON CONFLICT(site,board,threadkey) DO UPDATE SET "
+                               "title=CASE WHEN past_entries.title IS NULL OR past_entries.title='' THEN excluded.title ELSE past_entries.title END, "
+                               "location=COALESCE(past_entries.location,excluded.location), "
+                               "readpos=MAX(COALESCE(past_entries.readpos,0),excluded.readpos), "
+                               "updatedAt=MAX(COALESCE(past_entries.updatedAt,0),excluded.updatedAt)",
+                               (site, board, threadkey, row["title"], row["url"], row["readCount"], updated))
+                else:
+                    db.execute("INSERT INTO past_entries(site,board,threadkey,title,location,updatedAt) "
+                               "VALUES(?,?,?,?,?,?) ON CONFLICT(site,board,threadkey) DO UPDATE SET "
+                               "title=CASE WHEN past_entries.title IS NULL OR past_entries.title='' THEN excluded.title ELSE past_entries.title END, "
+                               "location=COALESCE(past_entries.location,excluded.location),updatedAt=MAX(COALESCE(past_entries.updatedAt,0),excluded.updatedAt)",
+                               (site, board, threadkey, row["title"], row["url"], updated))
+                applied += 1
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+    reads = profile / "threadread.sqlite"
+    if reads.is_file() and not reads.is_symlink():
+        with closing(sqlite3.connect(reads, timeout=10)) as db:
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("PRAGMA trusted_schema=OFF")
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "thread_reads" in tables:
+                cols = {r[1] for r in db.execute("PRAGMA table_info(thread_reads)")}
+                stamp_col = "position_updated_at" if "position_updated_at" in cols else "updatedAt"
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    for row in imports:
+                        if row["readCount"] < 0:
+                            continue
+                        key = resolved_keys.get(row["url"]) or parse_thread(row["url"])
+                        if not key:
+                            continue
+                        site, board, threadkey = key
+                        old = db.execute(f"SELECT cr,createdAt,COALESCE(NULLIF({stamp_col},0),updatedAt),updatedAt FROM thread_reads WHERE site=? AND board=? AND threadkey=?",
+                                         key).fetchone()
+                        position_at = row["positionUpdatedAtMs"] or row["lastOpenedAtMs"]
+                        if position_at <= 0:
+                            continue
+                        if old and (position_at, row["readCount"]) <= (old[2] or 0, old[0] if old[0] is not None else -1):
+                            continue
+                        values = {"site": site, "board": board, "threadkey": threadkey,
+                                  "cr": row["readCount"], "createdAt": old[1] if old else position_at,
+                                  "updatedAt": max(position_at, (old[3] or 0) if old else 0),
+                                  "position_updated_at": position_at,
+                                  "read_responses": row["readCount"],
+
+                                  "reading_url": row["url"], "reading_title": row["title"]}
+                        selected = {k: v for k, v in values.items() if k in cols}
+                        names = list(selected)
+                        placeholders = ",".join("?" for _ in names)
+                        updates = ",".join(f"{k}=excluded.{k}" for k in names if k not in {"site", "board", "threadkey", "createdAt"})
+                        db.execute(f"INSERT INTO thread_reads({','.join(names)}) VALUES({placeholders}) "
+                                   f"ON CONFLICT(site,board,threadkey) DO UPDATE SET {updates}",
+                                   tuple(selected[k] for k in names))
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    raise
+            if "recently_reads" in tables:
+                cols = {r[1] for r in db.execute("PRAGMA table_info(recently_reads)")}
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    for row in imports:
+                        if row["lastOpenedAtMs"] <= 0:
+                            continue
+                        key = resolved_keys.get(row["url"]) or parse_thread(row["url"])
+                        if not key:
+                            continue
+                        site, board, threadkey = key
+                        values = {"site": site, "board": board, "threadkey": threadkey,
+                                  "url": row["url"], "title": row["title"],
+                                  "cr": row["readCount"] if row["readCount"] >= 0 else None,
+                                  "createdAt": row["lastOpenedAtMs"], "updatedAt": row["lastOpenedAtMs"]}
+                        selected = {k: v for k, v in values.items() if k in cols}
+                        names = list(selected)
+                        updates = ",".join(
+                            f"{name}=CASE WHEN excluded.{name} IS NOT NULL THEN excluded.{name} ELSE recently_reads.{name} END"
+                            for name in names if name not in {"site", "board", "threadkey", "createdAt"})
+                        db.execute(f"INSERT INTO recently_reads({','.join(names)}) VALUES({','.join('?' for _ in names)}) "
+                                   f"ON CONFLICT(site,board,threadkey) DO UPDATE SET {updates} "
+                                   "WHERE excluded.updatedAt > COALESCE(recently_reads.updatedAt,0)",
+                                   tuple(selected[name] for name in names))
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    raise
+    return applied
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+    parser = argparse.ArgumentParser(description="Sikiの既読位置と履歴を交換し、統合スナップショットを書き出します")
+    parser.add_argument("profile", type=Path)
+    parser.add_argument("exchange", type=Path)
+    parser.add_argument("incoming", type=Path, nargs="+")
+    args = parser.parse_args()
+    try:
+        if not args.profile.is_dir() or not args.exchange.is_dir():
+            raise ValueError("既存のSikiプロファイルと交換先フォルダを指定してください")
+        documents = []
+        for incoming in args.incoming:
+            if incoming.is_symlink() or not incoming.is_file():
+                raise ValueError("invalid incoming snapshot")
+            with incoming.open("rb") as stream:
+                documents.append(normalize_document(stream.read(MAX_INPUT_BYTES + 1)))
+        remote = merge_documents(*documents)
+        local = read_profile(args.profile)
+        combined = merge_documents(remote, local)
+        encoded = encode_document(combined)
+        count = apply_history_and_positions(args.profile, combined)
+        safe_write(args.exchange / OUTPUT_NAME, encoded)
+        # Favorites are added through Siki's own UI command by the plugin, never by editing bookmark.db.
+        local_favorites = {r["url"] for r in local["threads"] if r["bookmarkStar"] > 0}
+        pending = [r for r in remote["threads"] if r["bookmarkStar"] > 0 and r["url"] not in local_favorites]
+        safe_write(args.exchange / PENDING_BOOKMARKS,
+                   json.dumps(pending, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    except (ValueError, OSError, sqlite3.Error, json.JSONDecodeError, RecursionError):
+        parser.exit(2, "Sikiプロファイルの同期を完了できませんでした。プロファイル、DB形式、同期ファイルを確認してください。\n")
+    print(f"統合スナップショットを更新しました（履歴・既読位置 {count}件）")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

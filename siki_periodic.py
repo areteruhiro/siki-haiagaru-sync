@@ -66,7 +66,7 @@ def main():
     parser.add_argument("backup", type=Path)
     parser.add_argument("exchange", type=Path)
     parser.add_argument("received", type=Path)
-    parser.add_argument("--minutes", type=int, choices=range(15, 1441), metavar="15〜1440", default=60)
+    parser.add_argument("--minutes", type=int, choices=range(5, 1441), metavar="5〜1440", default=60)
     parser.add_argument("--once", action="store_true", help="一度だけ確認して終了")
     args = parser.parse_args()
     previous = {}
