@@ -30,7 +30,7 @@ Siki Home Path/
 
 1. `sync-config.example.json` を複製し、同じフォルダに `sync-config.json` という名前で保存します。この設定ファイルは配布ZIPに含まれないため、プラグインを更新しても残ります。
 2. `backupDirectory` にSikiのバックアップZIP保存先、`exchangeDirectory` にPCとスマホで共用するフォルダ、`receivedDirectory` にスマホから受け取った履歴をPC内に保存するフォルダを指定します。3つのフォルダは先に作成してください。
-3. **MEGAで同期する場合**は、HaiagaruのMEGA同期が作成するクラウド上の `Haiagaru/SikiSync` フォルダだけを、PC版MEGAデスクトップアプリで同期します。`Haiagaru` 直下には通常のバックアップが置かれるため、容量の大きいバックアップ一式をPCへ同期しないよう、必ず `SikiSync` サブフォルダを選んでください。そのローカル同期先を `exchangeDirectory` に指定します。PCのプラグインは指定されたローカルフォルダを読み書きし、MEGAデスクトップアプリがクラウドへ反映します。`receivedDirectory` は交換フォルダの外に置いてください。
+3. **MEGAで同期する場合**は、ChMateと同じMEGAアカウントでPC版MEGAデスクトップアプリにログインします。`Haiagaru/SikiSync` がまだない場合、Android側の設定でMEGAへログインし、「今すぐ同期」を一度実行すると作成されます。その後、クラウド上の `Haiagaru/SikiSync` フォルダだけをPCへ同期します。`Haiagaru` 直下には通常のバックアップが置かれるため、容量の大きいバックアップ一式をPCへ同期しないよう、必ず `SikiSync` サブフォルダを選んでください。そのローカル同期先を `exchangeDirectory` に指定します。PCのプラグインは指定されたローカルフォルダを読み書きし、MEGAデスクトップアプリがクラウドへ反映します。`receivedDirectory` は交換フォルダの外に置いてください。
 4. Python 3.10以降をインストールします。Windowsは `pythonExecutable` を `py`、`pythonArgs` を `["-3", "-I"]` にします。macOS/Linuxは `python3` と `["-I"]` を使います。
 5. `intervalMinutes` にPC側の確認間隔を分単位で指定します。15～1440分の範囲で、初期値は60分です。
 
@@ -57,8 +57,9 @@ Siki Home Path/
 
 1. ChMateの **Haiagaru設定 → バックアップ・機種変更 → Siki PC版とのMEGA同期（試験中）** を開きます。
 2. 「既存のMEGA設定・ログインを開く」からMEGAバックアップ・同期の追加パッチが有効か確認し、未ログインなら既存のMEGAアカウントへログインします。専用のフォルダ選択やパスワード再入力はありません。
-3. 同期間隔（1・6・24時間）を選んで保存します。Androidは既存の暗号化済みMEGAセッションを使い、`Haiagaru/SikiSync` の2種類の閲覧履歴JSONだけを読み書きします。通常バックアップのフォルダやZIPには触れません。
-4. PC側ではSikiプラグインとMEGAデスクトップアプリを起動しておきます。AndroidはOSの省電力制御で実行時刻が前後することがあります。PC側はSikiを終了している間は動作しません。
+3. 初回は「今すぐ同期」を一度実行します。`Haiagaru/SikiSync` が作成され、ChMate履歴がアップロードされます。PCからSiki履歴を先に渡す場合も、この初回処理で同期先を作成してください。
+4. 同期間隔（1・6・24時間）を選んで保存します。Androidは既存の暗号化済みMEGAセッションを使い、`Haiagaru/SikiSync` の2種類の閲覧履歴JSONだけを読み書きします。通常バックアップのフォルダやZIPには触れません。
+5. PC側ではSikiプラグインとMEGAデスクトップアプリを起動しておきます。AndroidはOSの省電力制御で実行時刻が前後することがあります。PC側はSikiを終了している間は動作しません。
 
 同期を止めるときは、Android側で定期同期をオフにし、Sikiの **設定 → プラグイン** でもプラグインを無効にします。MEGAアカウント自体のログアウトや既存バックアップの削除は行いません。
 
