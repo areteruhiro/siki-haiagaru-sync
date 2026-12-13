@@ -30,7 +30,7 @@ Siki Home Path/
 
 1. `sync-config.example.json` を複製し、同じフォルダに `sync-config.json` という名前で保存します。この設定ファイルは配布ZIPに含まれないため、プラグインを更新しても残ります。
 2. `backupDirectory` にSikiのバックアップZIP保存先、`exchangeDirectory` にPCとスマホで共用するフォルダ、`receivedDirectory` にスマホから受け取った履歴をPC内に保存するフォルダを指定します。3つのフォルダは先に作成してください。
-3. MEGAを使う場合は、PCのMEGA同期フォルダ内に専用の交換フォルダを作り、それを `exchangeDirectory` に指定します。Android側でも同じフォルダを選びます。`receivedDirectory` は交換フォルダの外に置いてください。
+3. **PC側でMEGAを使う場合**は、PC版MEGAデスクトップアプリでローカルフォルダとMEGAクラウド上のフォルダを同期する設定を作ります。同期対象にしたローカルフォルダを `exchangeDirectory` に指定してください。プラグインはそのローカルフォルダへファイルを書き、MEGAデスクトップアプリがクラウドへ同期します。プラグイン自身はMEGAのアカウントやAPIに接続しません。PC側の同期が動いている間はMEGAデスクトップアプリも起動しておきます。`receivedDirectory` は交換フォルダの外に置いてください。
 4. Python 3.10以降をインストールします。Windowsは `pythonExecutable` を `py`、`pythonArgs` を `["-3", "-I"]` にします。macOS/Linuxは `python3` と `["-I"]` を使います。
 5. `intervalMinutes` にPC側の確認間隔を分単位で指定します。15～1440分の範囲で、初期値は60分です。
 
@@ -56,7 +56,7 @@ Siki Home Path/
 ## 2. Android側の定期同期を設定する
 
 1. ChMateの **Haiagaru設定 → バックアップ・機種変更 → Siki PC版との定期同期（試験中）** を開きます。
-2. 1・6・24時間から間隔を選び、Androidのフォルダ選択画面でPCと共用する交換フォルダを選び、アクセスを許可します。
+2. 1・6・24時間から間隔を選び、Androidのフォルダ選択画面でPCと共用する交換フォルダを選び、アクセスを許可します。MEGAのフォルダが選択肢に表示されない端末では、Android側の定期同期からMEGAへ直接アクセスできません。その場合はAndroidのローカルフォルダを選び、MEGAアプリを使ったファイルの手動受け渡しを利用してください。
 3. 両側の定期処理が動くと履歴ファイルが交換されます。AndroidはOSの省電力制御で実行時刻が前後することがあります。PC側はSikiを終了している間は動作しません。
 
 同期を止めるときは、Android側で定期同期をオフにし、Sikiの **設定 → プラグイン** でもプラグインを無効にします。
