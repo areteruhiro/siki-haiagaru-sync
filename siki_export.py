@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from contextlib import closing
 import ipaddress
 import json
@@ -151,6 +152,9 @@ def write_snapshot(directory: Path, entries: list[dict]) -> bool:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Sikiのバックアップから閲覧履歴だけを書き出します。")
     parser.add_argument("backup", type=Path)
     parser.add_argument("output_directory", type=Path)

@@ -1,5 +1,6 @@
 """Open a selected ChMate history entry with the Siki desktop application."""
 import argparse
+import sys
 import json
 from pathlib import Path
 import re
@@ -35,6 +36,9 @@ def display(text):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description="ChMateの履歴から選んだスレをSikiで開きます。")
     parser.add_argument("history", type=Path)
     parser.add_argument("--siki", type=Path, help="Siki本体の実行ファイル。省略するとURLを表示します。")
