@@ -18,7 +18,7 @@ python siki_export.py Siki-backup.zip exchange-folder
 
 Siki側のデータ形式に変更があった場合は、読み取り側のアダプターを更新します。交換ファイルの形式はSikiの内部形式と独立しており、対応外の版や壊れたバックアップを検出した場合は既存の出力を維持します。常駐プロセスやネットワーク通信はありません。
 
-現時点ではPC側の書き出し段階です。Haiagaruへの取り込み、お気に入り・既読位置、Sikiへの書き戻しは未実装です。SikiArc標準のGoogle Drive同期とは別の方式です。
+対応するHaiagaru開発版では、バックアップ・復元の「Siki PC版の閲覧履歴を開く（試験中）」を選び、Androidのファイル選択画面で交換ファイルを開きます。履歴は更新日時順に表示され、項目を選ぶとChMateでスレを開けます。同期フォルダの変更を見るときはファイルを開き直してください。お気に入り・既読位置の同期とSikiへの書き戻しは未実装です。SikiArc標準のGoogle Drive同期とは別の方式です。
 
 - [Sikiのバックアップとファイル構成](https://sikiapp.net/settings/)
 - [Sikiプラグイン公開仕様](https://sikiapp.net/plugin-development/)
