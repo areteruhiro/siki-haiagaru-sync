@@ -2,7 +2,7 @@
   "pythonExecutable": "py",
   "pythonArgs": ["-3", "-I"],
   "backupDirectory": "C:\\Users\\your-name\\AppData\\Roaming\\siki\\profile\\backup",
-  "exchangeDirectory": "C:\\Users\\your-name\\MEGA\\Siki-Haiagaru",
+  "exchangeDirectory": "C:\\Users\\your-name\\MEGA\\Haiagaru\\SikiSync",
   "receivedDirectory": "C:\\Users\\your-name\\Documents\\Siki-Haiagaru-Received",
   "intervalMinutes": 60
 }
