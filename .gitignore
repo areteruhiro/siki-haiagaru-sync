@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.zip
+siki-reading-history.v1.json
+.siki-export-*.tmp
