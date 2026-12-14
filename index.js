@@ -2,7 +2,7 @@ module.exports.type = 'startup'
 module.exports.meta = {
   name: 'siki-haiagaru-sync',
   description: 'SikiとChMateの閲覧履歴・お気に入り・既読位置をMEGAで同期します',
-  version: '1.2.0-beta.1',
+  version: require('./package.json').version,
   needVersion: '0.43.14'
 }
 
@@ -17,6 +17,8 @@ function pythonScript(directory, script) {
 }
 
 const SESSION_FILE = '.siki-haiagaru-mega-session.v1.enc'
+const CREDENTIALS_FILE = '.siki-haiagaru-mega-credentials.v1.enc'
+const CREDENTIALS_HEADER = 'SikiHaiagaruMegaCredentials:1\n'
 let timer
 let active = false
 let running = false
@@ -51,9 +53,12 @@ function readConfig(directory) {
   if (config.megaDirect === true && !fs.existsSync(path.join(profileDirectory, 'pastlog.sqlite'))) {
     throw new Error('profileDirectory must contain the active Siki pastlog.sqlite')
   }
-  if (typeof config.pythonExecutable !== 'string' ||
+  const helperName = process.platform === 'win32' ? 'siki-sync-worker.exe' : 'siki-sync-worker'
+  const helperPath = path.join(directory, helperName)
+  const helper = fs.existsSync(helperPath) && fs.lstatSync(helperPath).isFile() ? helperPath : null
+  if (!helper && (typeof config.pythonExecutable !== 'string' ||
       config.pythonExecutable.length < 1 || config.pythonExecutable.length > 1024 ||
-      !/[\\/](python3?|python\.exe|python3\.exe|py\.exe)$|^(python3?|python|py)$/i.test(config.pythonExecutable)) {
+      !/^(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?$/i.test(path.basename(config.pythonExecutable)))) {
     throw new Error('pythonExecutable must be an executable path')
   }
   if (config.megaDirect !== undefined && typeof config.megaDirect !== 'boolean') {
@@ -76,6 +81,7 @@ function readConfig(directory) {
     exchangeDirectory,
     receivedDirectory,
     minutes,
+    helper,
     pythonExecutable: config.pythonExecutable,
     pythonArgs: args,
     megaDirect: config.megaDirect === true
@@ -95,7 +101,7 @@ function requiredDirectory(value) {
 
 function runPythonOnce(directory, config) {
   const script = path.join(directory, 'siki_periodic.py')
-  const args = config.pythonArgs.concat(pythonScript(directory, script), [
+  const args = (config.helper ? ['--worker', 'periodic'] : config.pythonArgs.concat(pythonScript(directory, script))).concat([
     config.backupDirectory,
     config.exchangeDirectory,
     config.receivedDirectory,
@@ -104,7 +110,7 @@ function runPythonOnce(directory, config) {
   ])
 
   return new Promise((resolve, reject) => {
-    execFile(config.pythonExecutable, args, {
+    execFile(config.helper || config.pythonExecutable, args, {
       cwd: directory,
       shell: false,
       windowsHide: true,
@@ -116,10 +122,10 @@ function runPythonOnce(directory, config) {
 
 function runProfileSync(directory, config, incomingFile) {
   const script = path.join(directory, 'siki_profile_sync.py')
-  const args = config.pythonArgs.concat(pythonScript(directory, script), [config.profileDirectory,
+  const args = (config.helper ? ['--worker', 'profile'] : config.pythonArgs.concat(pythonScript(directory, script))).concat([config.profileDirectory,
     config.exchangeDirectory, ...incomingFile])
   return new Promise((resolve, reject) => {
-    execFile(config.pythonExecutable, args, {
+    execFile(config.helper || config.pythonExecutable, args, {
       cwd: directory,
       shell: false,
       windowsHide: true,
@@ -224,6 +230,38 @@ function sessionPath(directory) {
   return path.join(directory, SESSION_FILE)
 }
 
+function loadCredentials(safeStorage, file) {
+  try {
+    const metadata = fs.lstatSync(file)
+    if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > 16384) return null
+    const envelope = fs.readFileSync(file, 'utf8')
+    if (!envelope.startsWith(CREDENTIALS_HEADER)) return null
+    const data = Buffer.from(envelope.slice(CREDENTIALS_HEADER.length).trim(), 'base64')
+    const value = JSON.parse(safeStorage.decryptString(data))
+    if (typeof value.email !== 'string' || value.email.length < 1 || value.email.length > 320 ||
+        typeof value.password !== 'string' || value.password.length < 1 || value.password.length > 1024) return null
+    return { email: value.email, password: value.password }
+  } catch (_error) { return null }
+}
+
+function removeCredentials(file) {
+  try { fs.unlinkSync(file) } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+}
+
+function saveCredentials(safeStorage, file, email, password) {
+  if (!safeStorageCanPersist(safeStorage)) throw new Error('Credential encryption unavailable')
+  const data = safeStorage.encryptString(JSON.stringify({ email, password }))
+  const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
+  fs.writeFileSync(temporary, CREDENTIALS_HEADER + data.toString('base64') + '\n', { flag: 'wx', mode: 0o600 })
+  try {
+    fs.renameSync(temporary, file)
+  } finally {
+    try { fs.unlinkSync(temporary) } catch (_error) {}
+  }
+}
+
 function loadSession(safeStorage, file) {
   if (!fs.existsSync(file)) return null
   const metadata = fs.lstatSync(file)
@@ -277,7 +315,7 @@ async function openLoginWindow(electron, safeStorage, file, config, directory) {
 
   const win = new electron.BrowserWindow({
     width: 460,
-    height: 620,
+    height: 720,
     minWidth: 420,
     minHeight: 560,
     resizable: true,
@@ -301,9 +339,13 @@ async function openLoginWindow(electron, safeStorage, file, config, directory) {
   await win.loadFile(path.join(__dirname, 'mega-login.html'))
 
   const encrypted = safeStorageCanPersist(safeStorage)
+  const credentialsFile = path.join(directory, CREDENTIALS_FILE)
   const persistMessage = encrypted
-    ? 'パスワードは保存しません。暗号化したMEGAセッションだけをこのPCに保存します。'
+    ? 'ログイン情報の保存は任意です。保存した情報は再ログインの入力欄に復元されます。'
     : 'OSの安全な資格情報ストアが使えないため、ログイン状態は再起動後に保持されません。'
+  await win.webContents.executeJavaScript(`window.configureSikiMegaCredentials(${JSON.stringify({
+    available: encrypted, saved: encrypted ? loadCredentials(safeStorage, credentialsFile) : null
+  })})`)
   await setLoginStatus(win, persistMessage)
 
   let polling = false
@@ -311,12 +353,31 @@ async function openLoginWindow(electron, safeStorage, file, config, directory) {
     if (!active || win.isDestroyed() || polling) return
     polling = true
     try {
-      const request = await win.webContents.executeJavaScript(
-        '(() => { const value = window.__sikiMegaCredentials || null; window.__sikiMegaCredentials = null; return value; })()', true)
+      const { request, forget } = await win.webContents.executeJavaScript(
+        `(() => {
+          const request = window.__sikiMegaCredentials || null;
+          const forget = window.__sikiMegaForget === true;
+          window.__sikiMegaCredentials = null;
+          window.__sikiMegaForget = false;
+          return { request, forget };
+        })()`)
+      if (forget) {
+        try {
+          removeCredentials(credentialsFile)
+          await win.webContents.executeJavaScript('window.sikiMegaCredentialsDeleted()')
+          await setLoginStatus(win, '保存済みのログイン情報を削除しました。')
+        } catch (_error) {
+          await setLoginStatus(win, '保存済みのログイン情報を削除できませんでした。', true)
+          return
+        }
+      }
       if (!request) return
       const email = typeof request.email === 'string' ? request.email.trim().slice(0, 320) : ''
       const password = typeof request.password === 'string' ? request.password.slice(0, 1024) : ''
       const secondFactorCode = typeof request.secondFactorCode === 'string' ? request.secondFactorCode.trim().slice(0, 32) : ''
+      request.email = ''
+      request.password = ''
+      request.secondFactorCode = ''
       if (!email || !password) {
         await setLoginStatus(win, 'メールアドレスとパスワードを入力してください。', true)
         return
@@ -329,7 +390,7 @@ async function openLoginWindow(electron, safeStorage, file, config, directory) {
           email,
           password,
           secondFactorCode: secondFactorCode || undefined,
-          userAgent: 'Siki-Haiagaru-Sync/1.2.0-beta.1',
+          userAgent: `Siki-Haiagaru-Sync/${module.exports.meta.version}`,
           keepalive: false,
           autoload: false
         })
@@ -339,29 +400,37 @@ async function openLoginWindow(electron, safeStorage, file, config, directory) {
           delete storage.options.password
           delete storage.options.secondFactorCode
         }
-        if (!active) {
+        if (!active || win.isDestroyed()) {
           storage.api.close()
           return
         }
+        clearInterval(poll)
         megaStorage = storage.toJSON()
         storage.api.close()
-        if (safeStorageCanPersist(safeStorage)) {
-          saveSession(safeStorage, file, storage)
-          await setLoginStatus(win, 'ログインしました。同期を開始します。')
-        } else {
-          await setLoginStatus(win, 'ログインしました。今回は同期できますが、次回起動時に再ログインが必要です。')
+        let persisted = false
+        let credentialsUpdated = true
+        try {
+          if (encrypted) {
+            saveSession(safeStorage, file, storage)
+            persisted = true
+          }
+        } catch (_error) { /* The in-memory session can still be used. */ }
+        try {
+          if (encrypted && request.save === true) saveCredentials(safeStorage, credentialsFile, email, password)
+          else removeCredentials(credentialsFile)
+        } catch (_error) {
+          credentialsUpdated = false
         }
-        request.email = ''
-        request.password = ''
-        request.secondFactorCode = ''
+        const message = !credentialsUpdated
+          ? 'ログインしました。PCへのログイン情報の保存または削除を完了できませんでした。'
+          : persisted ? 'ログインしました。同期を開始します。'
+            : 'ログインしました。次回起動時に再ログインが必要です。'
+        await setLoginStatus(win, message)
         setTimeout(() => {
           if (!win.isDestroyed()) win.close()
           if (active) void runSync(directory, config)
-        }, 900)
+        }, persisted && credentialsUpdated ? 900 : 3000)
       } catch (_error) {
-        request.email = ''
-        request.password = ''
-        request.secondFactorCode = ''
         await setLoginStatus(win, 'ログインできませんでした。入力内容、2段階認証コード、通信状態を確認してください。', true)
       }
     } catch (_error) {

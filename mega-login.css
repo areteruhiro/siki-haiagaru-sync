@@ -56,6 +56,26 @@ button {
 
 button:disabled { opacity: .6; cursor: wait; }
 
+.save-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+
+.save-option input {
+  width: auto;
+  min-height: 0;
+  accent-color: #1565c0;
+}
+
+#forget-credentials {
+  margin-top: 8px;
+  background: transparent;
+  color: CanvasText;
+  border: 1px solid GrayText;
+}
+
 #status {
   min-height: 3em;
   margin: 18px 0 12px;

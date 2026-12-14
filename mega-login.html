@@ -22,10 +22,12 @@
       <label for="two-factor">2段階認証コード（設定している場合）</label>
       <input id="two-factor" name="one-time-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32">
 
+      <label class="save-option"><input id="save-credentials" type="checkbox" disabled> メールアドレスとパスワードを保存する（自己責任）</label>
+      <button id="forget-credentials" type="button" hidden>保存済みのログイン情報を削除</button>
       <button id="login-button" type="submit">ログインして同期</button>
     </form>
     <p id="status" role="status" aria-live="polite">ログイン情報はこのPC内でMEGAへ送信されます。</p>
-    <aside>保存するのは暗号化したMEGAセッションのみです。パスワードは保存しません。ローカルの同期データにはスレURL・タイトル・最終閲覧時刻が含まれます。</aside>
+    <aside>チェックを入れると、このPCのOSアカウントで使える暗号化ストレージに保存します。共有PCではオフにしてください。2段階認証コードは保存しません。</aside>
   </main>
 </body>
 </html>

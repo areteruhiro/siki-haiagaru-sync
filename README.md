@@ -8,7 +8,18 @@ PC版SikiとAndroid版ChMateの間で、スレの**お気に入り・閲覧履�
 
 定期同期を使う場合は、最初にPC版Sikiへプラグインを入れます。Siki 0.43.14を対象にしています。Sikiの汎用プラグインAPIには正式な互換性保証がないため、Siki更新後に動かなくなった場合はプラグインも更新してください。[Siki公式のプラグイン配置・有効化方法](https://sikiapp.net/plugin-development/)・[Home Pathとファイル構成](https://sikiapp.net/settings/)
 
-### プラグインを配置する
+### セットアップツールを使う
+
+1. [Windows用セットアップ（64ビット）](https://github.com/areteruhiro/siki-haiagaru-sync/releases/latest/download/Siki-Haiagaru-Setup.exe) をダウンロードします。Sikiを終了してから、ダウンロードしたファイルを起動します。同期用のPythonとNode.jsライブラリは同梱されています。
+2. 自動表示されたSikiのプロファイルを確認します。Sikiで保存先を変更している場合は **Tools → Home Path** と同じフォルダを選択します。**Plugin Directory** を変更している場合は、そのフォルダも指定します。
+3. 同期間隔を選んで **セットアップ** を押します。初期値は10分です。プラグインを配置し、MEGA同期用の設定を作成します。更新時は保存済みのログイン状態を引き継ぎ、変更前のプラグインをバックアップします。
+4. Sikiを起動し、**設定 → プラグイン** で **siki-haiagaru-sync** を有効にして再起動します。MEGAログイン画面が開いたら、スマートフォンと同じアカウントでログインします。
+
+macOS・Linuxでは、Python 3.10以降とTk、Node.jsを用意して、展開したソースフォルダ内で `python3 setup_sync.py` を実行できます。
+
+セットアップツールをソースからビルドするには、Python環境に `pyinstaller==6.19.0` をインストールし、Node.jsを利用できる状態で `python build_setup.py --output dist` を実行します。実行ファイルはビルドを実行したOS・アーキテクチャ向けに生成されます。
+
+### 手動でプラグインを配置する
 
 1. GitHubリポジトリの **Code → Download ZIP** からZIPをダウンロードして展開します。
 2. Sikiの **Tools → Home Path** を開き、その中の `plugins` フォルダを開きます。なければ作成します。
@@ -69,7 +80,9 @@ npm ci --omit=dev --ignore-scripts
 ## セキュリティと互換性
 
 - MEGA直接接続には、バージョンを固定した非公式Node.jsライブラリ [`megajs`](https://mega.js.org/docs/1.0/api) を使います。
-- パスワードと2段階認証コードは保存しません。MEGAセッションはOSの暗号化ストレージが利用できる場合だけ暗号化して保存します。安全な暗号化ストレージが使えない環境では、Siki再起動後に再ログインが必要です。
+- MEGAログイン画面の「メールアドレスとパスワードを保存する（自己責任）」は初期オフです。オンにしてログインに成功すると、このPCのOSの暗号化機能で保存し、次のログイン画面で入力欄に復元します。2段階認証コードはその都度入力してください。
+- 保存を解除するにはログイン画面でチェックを外すか、「保存済みのログイン情報を削除」を押します。Sikiを終了してプラグインフォルダ内の `.siki-haiagaru-mega-credentials.v1.enc` を削除することもできます。MEGAセッションは別に保存され、`.siki-haiagaru-mega-session.v1.enc` を削除すると次回起動時にログイン画面を開けます。
+- OSの暗号化ストレージが利用できない環境では、ログイン情報の保存ボタンが無効になり、Siki再起動後に再ログインが必要です。
 - Sikiのお気に入りはSiki本体の追加コマンド経由で登録し、`bookmark.db` を直接編集しません。Sikiの内部イベント仕様に依存するため、Siki更新時に互換性が変わる可能性があります。既存のお気に入りフォルダは移動しません。
 - Sikiの `pastlog.sqlite` と `threadread.sqlite` へ同期データを反映します。SQLiteのトランザクションとロック待ちを使い、Sikiの稼働中に書き込みます。
 - 同期ファイルにはURL・タイトル・時刻・★段階・既読レス数が含まれます。MEGAアカウントとPCのログイン状態を保護してください。

@@ -9,6 +9,7 @@ node_modules/
 siki-reading-history.v1.json
 .siki-export-*.tmp
 .siki-haiagaru-mega-session.v1.enc
+.siki-haiagaru-mega-credentials.v1.enc
 .siki-haiagaru-sync-state.json
 *.tmp
 
