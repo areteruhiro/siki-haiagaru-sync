@@ -18,6 +18,7 @@ RECEIVED_SITE = 'gpbc-plugin-haiagaru-sync-received'
 WORKER = 'siki-sync-worker.exe' if sys.platform == 'win32' else 'siki-sync-worker'
 PLUGIN_FILES = (
     'index.js', 'package.json', 'package-lock.json', 'README.md', 'docs',
+    'test_mega_transport.js',
     'sync-settings.html', 'sync-settings.js', 'sync-history.html', 'sync-history.js', 'sync-history.css',
     'mega-login.html', 'mega-login.css', 'mega-login.js', 'mega-transport.js',
     'siki_export.py', 'siki_open.py', 'siki_periodic.py', 'siki_profile_sync.py',

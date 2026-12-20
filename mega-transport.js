@@ -280,6 +280,16 @@ function legacyPhoneDocument(buffer) {
   return { threads }
 }
 
+function buildReceivedPhoneDocument(origins, legacyPhone, previous, invalidPhoneOrigin) {
+  const phoneDocuments = [...origins].filter(([name]) => name.startsWith('haiagaru-siki-origin-phone-'))
+    .map(([, data]) => validateSyncDocument(data))
+  if (legacyPhone) phoneDocuments.push(legacyPhoneDocument(legacyPhone))
+  const previousDocument = previous ? validateSyncDocument(previous) : null
+  const retainedPrevious = Boolean(previousDocument && (invalidPhoneOrigin || !phoneDocuments.length))
+  if (retainedPrevious) phoneDocuments.push(previousDocument)
+  return { document: mergeOriginDocuments(phoneDocuments), retainedPrevious }
+}
+
 async function syncMegaSnapshot(storage, config, runLocalRefresh) {
   await storage.reload(true)
   const folder = await ensureSikiFolder(storage)
@@ -336,28 +346,25 @@ async function syncMegaSnapshot(storage, config, runLocalRefresh) {
       origins.set(file.name, data)
       inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${inputPaths.length}.v2.json`, data))
     }
-    const phoneDocuments = [...origins].filter(([name]) => name.startsWith('haiagaru-siki-origin-phone-'))
-      .map(([, data]) => validateSyncDocument(data))
-    if (legacyPhoneData) phoneDocuments.push(legacyPhoneDocument(legacyPhoneData))
     const last = safeLocalFile(config.exchangeDirectory, ORIGIN_RECEIVED)
     let previous
     try {
       const stat = fs.lstatSync(last)
       if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= MAX_EXCHANGE_BYTES) {
         previous = fs.readFileSync(last)
-        const verified = validateSyncDocument(previous)
-        if (invalidPhoneOrigin || !phoneDocuments.length) {
-          phoneDocuments.push(verified)
-          if (verified.threads.length) inputPaths.push(replaceLocalFile(config.exchangeDirectory,
-            `siki-sync-input-${inputPaths.length}.v2.json`, previous))
-        }
+        validateSyncDocument(previous)
       }
     } catch (_error) { previous = null }
+    const receivedState = buildReceivedPhoneDocument(origins, legacyPhoneData, previous, invalidPhoneOrigin)
+    if (receivedState.retainedPrevious && validateSyncDocument(previous).threads.length) {
+      inputPaths.push(replaceLocalFile(config.exchangeDirectory,
+        `siki-sync-input-${inputPaths.length}.v2.json`, previous))
+    }
     if (!inputPaths.length && skipped) throw Error('有効な同期ファイルを取得できませんでした。')
     if (!inputPaths.length) inputPaths.push(replaceLocalFile(config.exchangeDirectory, 'siki-sync-input-0.v2.json',
       mergeOriginDocuments([])))
     await runLocalRefresh(inputPaths)
-    const received = mergeOriginDocuments(phoneDocuments)
+    const received = receivedState.document
     receivedChanged = !previous || syncDigest(received) !== syncDigest(previous)
     if (receivedChanged) replaceLocalFile(config.exchangeDirectory, ORIGIN_RECEIVED, received)
   } finally {
@@ -425,4 +432,4 @@ async function deleteMergedSnapshots(storage, config) {
   return deleted
 }
 
-module.exports = { syncMegaSnapshot, mergeOriginDocuments, deleteMergedSnapshots }
+module.exports = { syncMegaSnapshot, mergeOriginDocuments, buildReceivedPhoneDocument, deleteMergedSnapshots }
