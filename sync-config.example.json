@@ -7,5 +7,7 @@
   ],
   "exchangeDirectory": "C:\\Users\\your-name\\AppData\\Local\\Siki-Haiagaru-Sync\\exchange",
   "intervalMinutes": 10,
+  "autoSync": true,
+  "syncOnStartup": true,
   "megaDirect": true
 }

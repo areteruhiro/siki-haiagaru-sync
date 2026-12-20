@@ -19,6 +19,8 @@ VERSION = 2
 MAX_INPUT_BYTES = 8 * 1024 * 1024
 OUTPUT_NAME = "siki-sync-data.v2.json"
 PENDING_BOOKMARKS = "siki-pending-bookmarks.v2.json"
+ORIGIN_STATE = "siki-origin-state.v1.json"
+ORIGIN_LOCAL = "siki-origin-local.v1.json"
 THREAD_PATH = re.compile(r"^/(test|bbs)/read\.cgi/([A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)/([0-9]{1,18})(?:/[0-9]+)?/?$")
 
 
@@ -142,30 +144,105 @@ def safe_write(path: Path, data: bytes) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def high_water_rows(*documents: dict) -> dict:
+    rows = {}
+    for doc in documents:
+        for row in doc["threads"]:
+            old = rows.get(row["url"])
+            if old is None:
+                rows[row["url"]] = dict(row)
+            else:
+                for key in ("lastOpenedAtMs", "bookmarkStar", "readCount", "positionUpdatedAtMs"):
+                    old[key] = max(old[key], row[key])
+    return rows
+
+
+def origin_delta(local: dict, baseline: dict, remote: dict, own: dict) -> dict:
+    """Record only local advances beyond previously known and incoming values."""
+    known = high_water_rows(baseline, remote)
+    result = {row["url"]: row for row in own["threads"]}
+    for row in local["threads"]:
+        before = known.get(row["url"], {})
+        opened = row["lastOpenedAtMs"] if row["lastOpenedAtMs"] > before.get("lastOpenedAtMs", 0) else 0
+        star = row["bookmarkStar"] if row["bookmarkStar"] > before.get("bookmarkStar", 0) else 0
+        read = row["readCount"] if row["readCount"] > before.get("readCount", -1) else -1
+        if opened or star or read >= 0:
+            delta = dict(row, lastOpenedAtMs=opened, bookmarkStar=star, readCount=read,
+                         positionUpdatedAtMs=row["positionUpdatedAtMs"] if read >= 0 else 0)
+            result[row["url"]] = merge_row(result.get(row["url"]), delta)
+            # Own position source must retain even a count increase without a native timestamp change.
+            if read >= 0 and result[row["url"]]["readCount"] < read:
+                result[row["url"]].update(readCount=read, positionUpdatedAtMs=row["positionUpdatedAtMs"])
+    return dict(own, threads=sorted(result.values(), key=lambda row: row["url"]))
+
+
+def update_origin_state(exchange: Path, local: dict, remote: dict) -> None:
+    """Persist the baseline before applying remote rows, so retries cannot echo imports."""
+    import uuid
+    file = exchange / ORIGIN_STATE
+    empty = {"format": FORMAT, "version": VERSION, "createdAtMs": 0, "threads": []}
+    if file.exists():
+        if file.is_symlink() or not file.is_file() or file.stat().st_size > MAX_INPUT_BYTES * 2 + 4096:
+            raise ValueError("unsafe origin state")
+        state = json.loads(file.read_text(encoding="utf8"))
+        device = state["device"]
+        if not re.fullmatch(r"[0-9a-f]{32}", device):
+            raise ValueError("invalid origin device")
+        baseline = normalize_document(json.dumps(state["baseline"], ensure_ascii=False).encode())
+        own = normalize_document(json.dumps(state["own"], ensure_ascii=False).encode())
+        own = origin_delta(local, baseline, remote, own)
+    else:
+        # Existing merged history cannot be attributed to either device.
+        device = uuid.uuid4().hex
+        baseline = empty
+        own = empty
+    next_baseline = dict(empty, threads=sorted(high_water_rows(baseline, local, remote).values(),
+                                               key=lambda row: row["url"]))
+    if len(next_baseline["threads"]) > MAX_ROWS or len(own["threads"]) > MAX_ROWS:
+        raise ValueError("origin history limit exceeded")
+    encoded = encode_document(own)
+    state = dict(device=device, baseline=next_baseline, own=own)
+    data = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(data) > MAX_INPUT_BYTES * 2 + 4096:
+        raise ValueError("origin state size exceeded")
+    safe_write(file, data)
+    safe_write(exchange / ORIGIN_LOCAL, encoded)
+
+
 def bookmark_docs(profile: Path) -> list[dict]:
-    file = profile / "bookmark.db"
-    if not file.is_file() or file.is_symlink() or file.stat().st_size > MAX_INPUT_BYTES:
+    # Siki 0.43.14 stores current favorite documents in SQLite.
+    sqlite = profile / "bookmark.sqlite"
+    legacy = profile / "bookmark.db"
+    if sqlite.is_file() and not sqlite.is_symlink():
+        if sqlite.stat().st_size > 64 * 1024 * 1024:
+            raise ValueError("Siki bookmark database exceeds the limit")
+        with closing(sqlite3.connect(sqlite.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.execute("PRAGMA query_only=ON")
+            documents = [row[0] for row in db.execute(
+                "SELECT document FROM bookmark_documents LIMIT ?", (MAX_ROWS,))]
+    elif legacy.is_file() and not legacy.is_symlink() and legacy.stat().st_size <= MAX_INPUT_BYTES:
+        with legacy.open("r", encoding="utf-8") as stream:
+            from itertools import islice
+            documents = list(islice(stream, MAX_ROWS))
+    else:
         return []
     rows = []
-    with file.open("r", encoding="utf-8") as stream:
-        for line in stream:
-            if len(rows) >= MAX_ROWS:
-                break
-            try:
-                row = json.loads(line)
-            except (json.JSONDecodeError, RecursionError):
-                continue
-            if not isinstance(row, dict) or row.get("type") != "thread":
-                continue
-            url = canonical_thread_url(row.get("location"))
-            if not url:
-                continue
-            star = integer(row.get("star"), 0, 5) or 0
-            if not star:
-                continue
-            rows.append({"url": url, "title": str(row.get("title") or row.get("original") or "")[:512],
-                         "lastOpenedAtMs": 0, "bookmarkStar": star,
-                         "readCount": -1, "positionUpdatedAtMs": 0})
+    for text in documents:
+        try:
+            row = json.loads(text)
+        except (json.JSONDecodeError, RecursionError):
+            continue
+        if not isinstance(row, dict) or row.get("type") != "thread" or row.get("$$deleted"):
+            continue
+        url = canonical_thread_url(row.get("location"))
+        if not url:
+            continue
+        star = integer(row.get("star"), 0, 5) or 0
+        if not star:
+            continue
+        rows.append({"url": url, "title": str(row.get("title") or row.get("original") or "")[:512],
+                     "lastOpenedAtMs": 0, "bookmarkStar": star,
+                     "readCount": -1, "positionUpdatedAtMs": 0})
     return rows
 
 
@@ -382,6 +459,7 @@ def main() -> int:
         remote = merge_documents(*documents)
         local = read_profile(args.profile)
         combined = merge_documents(remote, local)
+        update_origin_state(args.exchange, local, remote)
         encoded = encode_document(combined)
         count = apply_history_and_positions(args.profile, combined)
         safe_write(args.exchange / OUTPUT_NAME, encoded)

@@ -1,0 +1,16 @@
+:root {color-scheme: light dark; font: 15px/1.45 system-ui, sans-serif;}
+* {box-sizing: border-box;}
+body {margin: 0; background: Canvas; color: CanvasText;}
+main {max-width: 1000px; margin: auto; padding: 20px;}
+h1 {margin: 0 0 8px; font-size: 1.4rem;}
+#status, #count {color: GrayText; font-size: .9rem; margin: 8px 0;}
+.filters {display: flex; gap: 8px; flex-wrap: wrap;}
+input, select, button {font: inherit; color: FieldText; background: Field; padding: 9px; border: 1px solid GrayText; border-radius: 6px;}
+input {flex: 1; min-width: 200px;}
+#rows {margin-top: 12px;}
+article {display: flex; gap: 12px; align-items: center; padding: 12px 0; border-top: 1px solid color-mix(in srgb, CanvasText 18%, Canvas);}
+article div {flex: 1; min-width: 0; overflow-wrap: anywhere;}
+article strong {display: block;}
+article small {color: GrayText;}
+button {cursor: pointer; flex-shrink: 0;}
+#more {margin-top: 12px; width: 100%;}

@@ -18,3 +18,6 @@ sync-config.json
 /siki-sync-*.v2.json
 /siki-pending-bookmarks.v2.json
 /chmate-received.v1.json
+
+/siki-origin-*.v1.json
+/siki-sync-status.v1.json

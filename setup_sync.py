@@ -17,6 +17,7 @@ PLUGIN = 'siki-haiagaru-sync'
 WORKER = 'siki-sync-worker.exe' if sys.platform == 'win32' else 'siki-sync-worker'
 PLUGIN_FILES = (
     'index.js', 'package.json', 'package-lock.json', 'README.md', 'docs',
+    'sync-settings.html', 'sync-settings.js', 'sync-history.html', 'sync-history.js', 'sync-history.css',
     'mega-login.html', 'mega-login.css', 'mega-login.js', 'mega-transport.js',
     'siki_export.py', 'siki_open.py', 'siki_periodic.py', 'siki_profile_sync.py',
     'sync-config.example.json',
@@ -102,6 +103,11 @@ def install(profile: Path, plugins: Path, exchange: Path, minutes: int, source: 
             'profileDirectory': str(profile), 'exchangeDirectory': str(exchange),
             'intervalMinutes': minutes, 'megaDirect': True,
         }
+        previous_config = installed_config(plugins)
+        for key in ('autoSync', 'syncOnStartup'):
+            value = previous_config.get(key)
+            if isinstance(value, bool):
+                config[key] = value
         if not (staged / WORKER).is_file():
             config.update(pythonExecutable=sys.executable, pythonArgs=['-I'])
         (staged / 'sync-config.json').write_text(json.dumps(config, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')

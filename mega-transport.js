@@ -14,6 +14,10 @@ const SIKI_NAME = /^siki-reading-history(?:-([0-9]{13}))?[.]v1[.]json$/
 const CHMATE_NAME = /^chmate-reading-history(?:-([0-9]{13}))?[.]v1[.]json$/
 const SYNC_NAME = /^haiagaru-siki-sync-([0-9]{13})(?:-[a-f0-9]{4})?[.]v2[.]json$/
 const SYNC_LOCAL_NAME = 'siki-sync-data.v2.json'
+const ORIGIN_NAME = /^haiagaru-siki-origin-(pc|phone)-([a-f0-9]{32})-([0-9]{13})-[a-f0-9]{4}[.]v1[.]json$/
+const ORIGIN_LOCAL = 'siki-origin-local.v1.json'
+const ORIGIN_SENT = 'siki-origin-sent.v1.json'
+const ORIGIN_RECEIVED = 'siki-origin-received.v1.json'
 
 function digest(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex')
@@ -125,7 +129,7 @@ async function readRemoteSync(file) {
 }
 
 function safeLocalFile(directory, name) {
-  if (!/^(?:siki-reading-history[.]v1[.]json|chmate-reading-history(?:-[0-9]{13})?[.]v1[.]json|siki-sync-data[.]v2[.]json|siki-sync-input(?:-[0-9]+)?[.]v2[.]json)$/.test(name)) {
+  if (!/^(?:siki-reading-history[.]v1[.]json|chmate-reading-history(?:-[0-9]{13})?[.]v1[.]json|siki-sync-data[.]v2[.]json|siki-sync-input(?:-[0-9]+)?[.]v2[.]json|siki-origin-(?:local|sent|received)[.]v1[.]json)$/.test(name)) {
     throw new Error('Unexpected local history filename')
   }
   const destination = path.join(directory, name)
@@ -164,6 +168,58 @@ async function uploadSikiSnapshot(folder, filePath, contents) {
   return uploaded
 }
 
+function mergeOriginDocuments(documents) {
+  const merged = new Map()
+  for (const doc of documents) for (const row of doc.threads) {
+    const old = merged.get(row.url)
+    if (!old) { merged.set(row.url, { ...row }); continue }
+    if (row.lastOpenedAtMs > old.lastOpenedAtMs && row.title) old.title = row.title
+    else if (!old.title) old.title = row.title
+    old.lastOpenedAtMs = Math.max(old.lastOpenedAtMs, row.lastOpenedAtMs)
+    old.bookmarkStar = Math.max(old.bookmarkStar, row.bookmarkStar)
+    if (row.readCount > old.readCount || row.readCount === old.readCount && row.positionUpdatedAtMs > old.positionUpdatedAtMs) {
+      old.readCount = row.readCount
+      old.positionUpdatedAtMs = row.positionUpdatedAtMs
+    }
+  }
+  if (merged.size > MAX_ROWS) throw new Error('Origin row limit exceeded')
+  const data = Buffer.from(JSON.stringify({format: SYNC_FORMAT, version: SYNC_VERSION,
+    createdAtMs: Date.now(), threads: [...merged.values()].sort((a, b) => a.url.localeCompare(b.url))}), 'utf8')
+  validateSyncDocument(data)
+  return data
+}
+
+function originFiles(folder) {
+  const selected = new Map()
+  for (const file of folder.children || []) {
+    const match = ORIGIN_NAME.exec(file.name)
+    if (file.directory || !match) continue
+    const key = match[1] + '-' + match[2]
+    const old = selected.get(key)
+    if (!old || file.name > old.name) selected.set(key, file)
+  }
+  if (selected.size > 32 || [...selected.values()].some(file =>
+      !Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_EXCHANGE_BYTES)) {
+    throw new Error('Origin snapshot limits exceeded')
+  }
+  return [...selected.values()]
+}
+
+async function uploadOrigin(folder, localPath, contents, device) {
+  const prefix = 'haiagaru-siki-origin-pc-' + device + '-'
+  const name = prefix + String(Date.now()).padStart(13, '0') + '-' + crypto.randomBytes(2).toString('hex') + '.v1.json'
+  const old = (folder.children || []).filter(file => !file.directory &&
+      ORIGIN_NAME.test(file.name) && file.name.startsWith(prefix))
+  const upload = folder.upload({ name, size: contents.length, forceHttps: true })
+  const [, uploaded] = await Promise.all([pipeline(createReadStream(localPath), upload), upload.complete])
+  if (!uploaded || uploaded.size !== contents.length || digest(await readRemoteSync(uploaded)) !== digest(contents)) {
+    throw new Error('MEGA origin upload verification failed')
+  }
+  for (const file of old) {
+    try { await new Promise((resolve, reject) => file.delete(false, error => error ? reject(error) : resolve())) } catch (_error) {}
+  }
+}
+
 async function downloadLegacySnapshots(folder) {
   const files = [newest(folder.children || [], SIKI_NAME), newest(folder.children || [], CHMATE_NAME)].filter(Boolean)
   if (files.length) return Promise.all(files.map(readRemote))
@@ -181,6 +237,8 @@ async function syncMegaSnapshot(storage, config, runLocalRefresh) {
   }
   const inputPaths = []
   const digests = new Set()
+  const origins = new Map()
+  const downloads = originFiles(folder)
   try {
     const legacy = remotes.length ? [] : await downloadLegacySnapshots(folder)
     for (const [index, data] of legacy.entries()) {
@@ -191,7 +249,15 @@ async function syncMegaSnapshot(storage, config, runLocalRefresh) {
       digests.add(syncDigest(data))
       inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${index}.v2.json`, data))
     }
+    for (const file of downloads) {
+      const data = await readRemoteSync(file)
+      origins.set(file.name, data)
+      inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${inputPaths.length}.v2.json`, data))
+    }
     await runLocalRefresh(inputPaths)
+    const received = mergeOriginDocuments([...origins].filter(([name]) => name.startsWith('haiagaru-siki-origin-phone-'))
+      .map(([, data]) => validateSyncDocument(data)))
+    replaceLocalFile(config.exchangeDirectory, ORIGIN_RECEIVED, received)
   } finally {
     for (const file of inputPaths) fs.unlinkSync(file)
   }
@@ -202,13 +268,56 @@ async function syncMegaSnapshot(storage, config, runLocalRefresh) {
   }
   const localContents = fs.readFileSync(localPath)
   validateSyncDocument(localContents)
+  let changed = false
   if (!digests.has(syncDigest(localContents))) {
+    changed = true
     await uploadSikiSnapshot(folder, localPath, localContents)
     // Prune only nodes whose contents contributed to the verified upload.
     for (const file of remotes.slice(4)) {
       try { await new Promise((resolve, reject) => file.delete(false, error => error ? reject(error) : resolve())) } catch (_error) {}
     }
   }
+
+  const stateFile = path.join(config.exchangeDirectory, 'siki-origin-state.v1.json')
+  const stateStat = fs.lstatSync(stateFile)
+  if (!stateStat.isFile() || stateStat.isSymbolicLink() || stateStat.size > MAX_EXCHANGE_BYTES * 2 + 4096) {
+    throw new Error('Invalid origin state')
+  }
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+  if (!/^[a-f0-9]{32}$/.test(state.device)) throw new Error('Invalid origin device')
+  const originPath = safeLocalFile(config.exchangeDirectory, ORIGIN_LOCAL)
+  const originStat = fs.lstatSync(originPath)
+  if (!originStat.isFile() || originStat.isSymbolicLink() || originStat.size > MAX_EXCHANGE_BYTES) throw new Error('Invalid local origin')
+  const origin = fs.readFileSync(originPath)
+  const own = validateSyncDocument(origin)
+  const known = [...origins].find(([name]) => name.startsWith('haiagaru-siki-origin-pc-' + state.device + '-'))
+  if (own.threads.length && (!known || syncDigest(known[1]) !== syncDigest(origin))) {
+    await uploadOrigin(folder, originPath, origin, state.device)
+    changed = true
+  }
+  replaceLocalFile(config.exchangeDirectory, ORIGIN_SENT, origin)
+  return { changed }
 }
 
-module.exports = { syncMegaSnapshot }
+async function deleteMergedSnapshots(storage, config) {
+  await storage.reload(true)
+  const haiagaru = await childFolder(storage.root, 'Haiagaru', false)
+  const folder = haiagaru ? await childFolder(haiagaru, 'SikiSync', false) : null
+  const files = (folder?.children || []).filter(file => file && !file.directory && SYNC_NAME.test(file.name))
+  let deleted = 0
+  for (const file of files) {
+    await new Promise((resolve, reject) => file.delete(false, error => error ? reject(error) : resolve()))
+    deleted++
+  }
+  const local = safeLocalFile(config.exchangeDirectory, SYNC_LOCAL_NAME)
+  try {
+    const stat = fs.lstatSync(local)
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Invalid integrated history cache')
+    fs.unlinkSync(local)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  return deleted
+}
+
+module.exports = { syncMegaSnapshot, mergeOriginDocuments, deleteMergedSnapshots }

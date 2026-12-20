@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none';">
+  <title>Siki・ChMate 同期履歴</title>
+  <link rel="stylesheet" href="sync-history.css">
+  <script src="sync-history.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1 id="title">同期履歴</h1>
+    <p id="status" role="status"></p>
+    <section class="filters">
+      <input type="search" id="search" placeholder="スレ名・板URLで検索" aria-label="検索">
+      <select id="kind" aria-label="表示形式"><option value="thread">スレ一覧</option><option value="board">板一覧</option></select>
+      <select id="order" aria-label="並べ替え"><option value="date">新しい順</option><option value="title">名前順</option></select>
+    </section>
+    <p id="count"></p>
+    <div id="rows"></div>
+    <button type="button" id="more" hidden>さらに表示</button>
+  </main>
+</body>
+</html>

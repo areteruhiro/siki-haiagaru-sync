@@ -38,8 +38,14 @@ class SetupTest(unittest.TestCase):
         })
         for name in SAVED_STATE:
             (target / name).write_text('fixture', encoding='utf-8')
+        saved = json.loads(config.read_text(encoding='utf-8'))
+        saved.update(autoSync=False, syncOnStartup=False)
+        config.write_text(json.dumps(saved), encoding='utf-8')
         _, backup = self.install(30)
-        self.assertEqual(json.loads(config.read_text(encoding='utf-8'))['intervalMinutes'], 30)
+        updated = json.loads(config.read_text(encoding='utf-8'))
+        self.assertEqual(updated['intervalMinutes'], 30)
+        self.assertIs(updated['autoSync'], False)
+        self.assertIs(updated['syncOnStartup'], False)
         self.assertEqual(json.loads((backup / 'sync-config.json').read_text(encoding='utf-8'))['intervalMinutes'], 10)
         for name in SAVED_STATE:
             self.assertEqual((target / name).read_text(encoding='utf-8'), 'fixture')
