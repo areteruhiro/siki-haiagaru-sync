@@ -15,6 +15,8 @@ const CHMATE_NAME = /^chmate-reading-history(?:-([0-9]{13}))?[.]v1[.]json$/
 const SYNC_NAME = /^haiagaru-siki-sync-([0-9]{13})(?:-[a-f0-9]{4})?[.]v2[.]json$/
 const SYNC_LOCAL_NAME = 'siki-sync-data.v2.json'
 const ORIGIN_NAME = /^haiagaru-siki-origin-(pc|phone)-([a-f0-9]{32})-([0-9]{13})-[a-f0-9]{4}[.]v1[.]json$/
+const DETAILS_NAME = /^haiagaru-siki-details-pc-([a-f0-9]{32})-([0-9]{13})-[a-f0-9]{4}[.]v1[.]json$/
+const DETAILS_LOCAL = 'siki-thread-details.v1.json'
 const ORIGIN_LOCAL = 'siki-origin-local.v1.json'
 const ORIGIN_SENT = 'siki-origin-sent.v1.json'
 const ORIGIN_RECEIVED = 'siki-origin-received.v1.json'
@@ -27,7 +29,7 @@ function validateDocument(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 1 || buffer.length > MAX_EXCHANGE_BYTES) {
     throw new Error('History exchange file size is outside the allowed range')
   }
-  const document = JSON.parse(buffer.toString('utf8'))
+  const document = JSON.parse(buffer.toString('utf8').replace(/^\uFEFF/, ''))
   if (!document || document.format !== FORMAT || document.version !== VERSION ||
       !Array.isArray(document.entries) || document.entries.length > MAX_ROWS) {
     throw new Error('History exchange file format is not supported')
@@ -39,7 +41,7 @@ function validateSyncDocument(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 1 || buffer.length > MAX_EXCHANGE_BYTES) {
     throw new Error('Sync exchange file size is outside the allowed range')
   }
-  const doc = JSON.parse(buffer.toString('utf8'))
+  const doc = JSON.parse(buffer.toString('utf8').replace(/^\uFEFF/, ''))
   if (!doc || doc.format !== SYNC_FORMAT || doc.version !== SYNC_VERSION ||
       !Array.isArray(doc.threads) || doc.threads.length > MAX_ROWS) {
     throw new Error('Sync exchange file format is not supported')
@@ -124,12 +126,17 @@ async function readRemoteSync(file) {
   if (!Buffer.isBuffer(contents) || contents.length !== file.size || contents.length > MAX_EXCHANGE_BYTES) {
     throw new Error('MEGA sync download size did not match')
   }
-  validateSyncDocument(contents)
+  try { validateSyncDocument(contents) }
+  catch (cause) {
+    const error = new Error('Invalid MEGA sync snapshot', { cause })
+    error.code = 'INVALID_SYNC_SNAPSHOT'
+    throw error
+  }
   return contents
 }
 
 function safeLocalFile(directory, name) {
-  if (!/^(?:siki-reading-history[.]v1[.]json|chmate-reading-history(?:-[0-9]{13})?[.]v1[.]json|siki-sync-data[.]v2[.]json|siki-sync-input(?:-[0-9]+)?[.]v2[.]json|siki-origin-(?:local|sent|received)[.]v1[.]json)$/.test(name)) {
+  if (!/^(?:siki-reading-history[.]v1[.]json|chmate-reading-history(?:-[0-9]{13})?[.]v1[.]json|siki-sync-data[.]v2[.]json|siki-sync-input(?:-[0-9]+)?[.]v2[.]json|siki-origin-(?:local|sent|received)[.]v1[.]json|siki-thread-details[.]v1[.]json)$/.test(name)) {
     throw new Error('Unexpected local history filename')
   }
   const destination = path.join(directory, name)
@@ -220,10 +227,57 @@ async function uploadOrigin(folder, localPath, contents, device) {
   }
 }
 
-async function downloadLegacySnapshots(folder) {
-  const files = [newest(folder.children || [], SIKI_NAME), newest(folder.children || [], CHMATE_NAME)].filter(Boolean)
-  if (files.length) return Promise.all(files.map(readRemote))
-  return [Buffer.from(JSON.stringify({ format: SYNC_FORMAT, version: SYNC_VERSION, threads: [] }), 'utf8')]
+async function syncThreadDetails(folder, directory, device) {
+  const filePath = safeLocalFile(directory, DETAILS_LOCAL)
+  try {
+    const stat = fs.lstatSync(filePath)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_EXCHANGE_BYTES) throw Error('Invalid thread details file')
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+  const contents = fs.readFileSync(filePath)
+  const doc = JSON.parse(contents.toString('utf8'))
+  if (doc.format !== 'siki-haiagaru-thread-details' || doc.version !== 1 ||
+      !Array.isArray(doc.threads) || doc.threads.length > MAX_ROWS) throw Error('Invalid thread details file')
+  if (!doc.threads.length) return false
+  const old = (folder.children || []).filter(node => !node.directory && DETAILS_NAME.exec(node.name)?.[1] === device)
+    .sort((a, b) => b.name.localeCompare(a.name))
+  if (old[0]?.size === contents.length && digest(await old[0].downloadBuffer({forceHttps: true, maxConnections: 1})) === digest(contents)) return false
+  const stamp = Math.max(Date.now(), Number(old[0] && DETAILS_NAME.exec(old[0].name)[2]) + 1 || 0)
+  const name = `haiagaru-siki-details-pc-${device}-${stamp}-${crypto.randomBytes(2).toString('hex')}.v1.json`
+  const upload = folder.upload({ name, size: contents.length, forceHttps: true })
+  const [, uploaded] = await Promise.all([pipeline(createReadStream(filePath), upload), upload.complete])
+  if (!uploaded || uploaded.size !== contents.length ||
+      digest(await uploaded.downloadBuffer({forceHttps: true, maxConnections: 1})) !== digest(contents)) {
+    throw Error('MEGA thread details upload verification failed')
+  }
+  for (const file of old) {
+    try { await new Promise((resolve, reject) => file.delete(false, error => error ? reject(error) : resolve())) } catch (_error) {}
+  }
+  return true
+}
+
+function legacyPhoneDocument(buffer) {
+  const entries = validateDocument(buffer).entries
+  const threads = []
+  for (const entry of entries) {
+    if (!entry || typeof entry.url !== 'string') continue
+    const row = { url: entry.url, title: typeof entry.title === 'string' ? entry.title.slice(0, 512) : '',
+      lastOpenedAtMs: Number.isSafeInteger(entry.updatedAtMs) && entry.updatedAtMs > 0 ? entry.updatedAtMs : 0,
+      bookmarkStar: 0, readCount: -1, positionUpdatedAtMs: 0 }
+    try {
+      const url = new URL(row.url)
+      if (url.hostname.endsWith('.5ch.net')) {
+        url.hostname = url.hostname.replace(/\.net$/, '.io')
+        url.protocol = 'https:'
+      }
+      row.url = url.href
+      validateSyncDocument(Buffer.from(JSON.stringify({ format: SYNC_FORMAT, version: SYNC_VERSION, threads: [row] })))
+      threads.push(row)
+    } catch (_error) {}
+  }
+  return { threads }
 }
 
 async function syncMegaSnapshot(storage, config, runLocalRefresh) {
@@ -239,25 +293,73 @@ async function syncMegaSnapshot(storage, config, runLocalRefresh) {
   const digests = new Set()
   const origins = new Map()
   const downloads = originFiles(folder)
+  const verifiedRemotes = []
+  let skipped = 0
+  let invalidPhoneOrigin = false
+  let receivedChanged = false
   try {
-    const legacy = remotes.length ? [] : await downloadLegacySnapshots(folder)
-    for (const [index, data] of legacy.entries()) {
-      inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${index}.v2.json`, data))
+    const legacyPhone = newest(folder.children || [], CHMATE_NAME)
+    let legacyPhoneData = null
+    if (legacyPhone) {
+      try { legacyPhoneData = await readRemote(legacyPhone) }
+      catch (error) {
+        if (!remotes.length && !downloads.length) throw error
+        skipped++
+        invalidPhoneOrigin = true
+      }
     }
-    for (const [index, remote] of remotes.entries()) {
-      const data = await readRemoteSync(remote)
+    const legacyPc = remotes.length ? null : newest(folder.children || [], SIKI_NAME)
+    for (const data of [legacyPhoneData, legacyPc ? await readRemote(legacyPc) : null].filter(Boolean)) {
+      inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${inputPaths.length}.v2.json`, data))
+    }
+    for (const remote of remotes) {
+      let data
+      try { data = await readRemoteSync(remote) }
+      catch (error) {
+        if (error.code !== 'INVALID_SYNC_SNAPSHOT') throw error
+        skipped++
+        continue
+      }
+      verifiedRemotes.push(remote)
       digests.add(syncDigest(data))
-      inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${index}.v2.json`, data))
+      inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${inputPaths.length}.v2.json`, data))
     }
     for (const file of downloads) {
-      const data = await readRemoteSync(file)
+      let data
+      try { data = await readRemoteSync(file) }
+      catch (error) {
+        if (error.code !== 'INVALID_SYNC_SNAPSHOT') throw error
+        skipped++
+        invalidPhoneOrigin ||= file.name.startsWith('haiagaru-siki-origin-phone-')
+        continue
+      }
       origins.set(file.name, data)
       inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${inputPaths.length}.v2.json`, data))
     }
+    const phoneDocuments = [...origins].filter(([name]) => name.startsWith('haiagaru-siki-origin-phone-'))
+      .map(([, data]) => validateSyncDocument(data))
+    if (legacyPhoneData) phoneDocuments.push(legacyPhoneDocument(legacyPhoneData))
+    const last = safeLocalFile(config.exchangeDirectory, ORIGIN_RECEIVED)
+    let previous
+    try {
+      const stat = fs.lstatSync(last)
+      if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= MAX_EXCHANGE_BYTES) {
+        previous = fs.readFileSync(last)
+        const verified = validateSyncDocument(previous)
+        if (invalidPhoneOrigin || !phoneDocuments.length) {
+          phoneDocuments.push(verified)
+          if (verified.threads.length) inputPaths.push(replaceLocalFile(config.exchangeDirectory,
+            `siki-sync-input-${inputPaths.length}.v2.json`, previous))
+        }
+      }
+    } catch (_error) { previous = null }
+    if (!inputPaths.length && skipped) throw Error('有効な同期ファイルを取得できませんでした。')
+    if (!inputPaths.length) inputPaths.push(replaceLocalFile(config.exchangeDirectory, 'siki-sync-input-0.v2.json',
+      mergeOriginDocuments([])))
     await runLocalRefresh(inputPaths)
-    const received = mergeOriginDocuments([...origins].filter(([name]) => name.startsWith('haiagaru-siki-origin-phone-'))
-      .map(([, data]) => validateSyncDocument(data)))
-    replaceLocalFile(config.exchangeDirectory, ORIGIN_RECEIVED, received)
+    const received = mergeOriginDocuments(phoneDocuments)
+    receivedChanged = !previous || syncDigest(received) !== syncDigest(previous)
+    if (receivedChanged) replaceLocalFile(config.exchangeDirectory, ORIGIN_RECEIVED, received)
   } finally {
     for (const file of inputPaths) fs.unlinkSync(file)
   }
@@ -273,7 +375,7 @@ async function syncMegaSnapshot(storage, config, runLocalRefresh) {
     changed = true
     await uploadSikiSnapshot(folder, localPath, localContents)
     // Prune only nodes whose contents contributed to the verified upload.
-    for (const file of remotes.slice(4)) {
+    for (const file of verifiedRemotes.slice(4)) {
       try { await new Promise((resolve, reject) => file.delete(false, error => error ? reject(error) : resolve())) } catch (_error) {}
     }
   }
@@ -296,7 +398,10 @@ async function syncMegaSnapshot(storage, config, runLocalRefresh) {
     changed = true
   }
   replaceLocalFile(config.exchangeDirectory, ORIGIN_SENT, origin)
-  return { changed }
+  if (config.sendThreadDetails !== false) {
+    changed = await syncThreadDetails(folder, config.exchangeDirectory, state.device) || changed
+  }
+  return { changed: changed || receivedChanged, receivedChanged, skipped }
 }
 
 async function deleteMergedSnapshots(storage, config) {

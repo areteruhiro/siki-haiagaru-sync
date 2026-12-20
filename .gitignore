@@ -21,3 +21,5 @@ sync-config.json
 
 /siki-origin-*.v1.json
 /siki-sync-status.v1.json
+
+siki-thread-details.v1.json

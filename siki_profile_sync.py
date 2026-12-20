@@ -21,6 +21,7 @@ OUTPUT_NAME = "siki-sync-data.v2.json"
 PENDING_BOOKMARKS = "siki-pending-bookmarks.v2.json"
 ORIGIN_STATE = "siki-origin-state.v1.json"
 ORIGIN_LOCAL = "siki-origin-local.v1.json"
+FLAT_THREAD_PATH = re.compile(r"^/(test|bbs)/read\.cgi/([A-Za-z0-9_-]+)/([0-9]{1,18})(?:/[0-9]+)?/?$")
 THREAD_PATH = re.compile(r"^/(test|bbs)/read\.cgi/([A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?)/([0-9]{1,18})(?:/[0-9]+)?/?$")
 
 
@@ -33,12 +34,14 @@ def canonical_thread_url(raw: object) -> str | None:
     if not url:
         return None
     parts = urlsplit(url)
-    match = THREAD_PATH.fullmatch(parts.path)
+    host = parts.hostname
+    machi = host == "machi.to" or host.endswith(".machi.to")
+    pattern = FLAT_THREAD_PATH if parts.path.startswith("/test/") or machi else THREAD_PATH
+    match = pattern.fullmatch(parts.path)
     if not match:
         return None
-    if (match[1] == "test") != ("/" not in match[2]):
+    if (match[1] == "test") != ("/" not in match[2]) and not (machi and "/" not in match[2]):
         return None
-    host = parts.hostname
     if host.endswith(".5ch.net"):
         host = host[:-4] + ".io"
     return parts._replace(scheme="https" if host.endswith(".5ch.io") else parts.scheme, netloc=host,
@@ -272,8 +275,10 @@ def read_profile(profile: Path) -> dict:
             try:
                 read_columns = {r[1] for r in db.execute("PRAGMA table_info(thread_reads)")}
                 position_column = "position_updated_at" if "position_updated_at" in read_columns else "updatedAt"
+                recent_columns = {r[1] for r in db.execute("PRAGMA table_info(recently_reads)")}
+                read_count = "COALESCE(t.cr,r.cr)" if "cr" in recent_columns else "t.cr"
                 for url0, title, cr, opened, updated in db.execute(
-                        f"SELECT r.url,r.title,t.cr,r.updatedAt,COALESCE(NULLIF(t.{position_column},0),t.updatedAt) FROM recently_reads r "
+                        f"SELECT r.url,r.title,{read_count},r.updatedAt,COALESCE(NULLIF(t.{position_column},0),t.updatedAt,r.updatedAt) FROM recently_reads r "
                         "LEFT JOIN thread_reads t USING(site,board,threadkey) WHERE r.url IS NOT NULL "
                         "ORDER BY r.updatedAt DESC LIMIT ?", (MAX_ROWS,)):
                     url = canonical_thread_url(url0)
@@ -295,20 +300,71 @@ def read_profile(profile: Path) -> dict:
             "threads": sorted(rows.values(), key=lambda row: row["url"])}
 
 
+# Site keys used by Siki's built-in site handlers and read databases.
+SITE_SUFFIXES = {
+    "5ch.io": "5ch.net", "5ch.net": "5ch.net", "bbspink.com": "bbspink.com",
+    "2ch.sc": "2ch.sc", "open2ch.net": "open2ch.net", "next2ch.net": "next2ch.net",
+    "machi.to": "machi.to", "shitaraba.net": "shitaraba.net", "jpnkn.com": "jpnkn.com",
+    "kenmo.org": "kenmo.org", "00c.org": "kenmo.org", "2ch2.net": "2ch2.net",
+    "eddibb.cc": "eddibb.cc",
+}
+
+
+DETAILS_LOCAL = "siki-thread-details.v1.json"
+
+
+def write_thread_details(profile: Path, exchange: Path) -> None:
+    """Export counts and real Siki post timestamps, without exporting any post text."""
+    details = {}
+
+    def record(raw_url, title, total=0, posted=0):
+        url = canonical_thread_url(raw_url)
+        if not url:
+            return
+        row = details.setdefault(url, {"url": url, "title": "", "responseCount": 0, "postedAtMs": 0})
+        if not row["title"] and title:
+            row["title"] = re.sub(r"[\x00-\x1f\x7f]", " ", str(title))[:512]
+        row["responseCount"] = max(row["responseCount"], integer(total, 0, 2_147_483_647) or 0)
+        row["postedAtMs"] = max(row["postedAtMs"], integer(posted) or 0)
+
+    past = profile / "pastlog.sqlite"
+    if past.is_file() and not past.is_symlink():
+        with closing(sqlite3.connect(past.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(past_entries)")}
+            if {"location", "title", "resnum", "updatedAt"}.issubset(columns):
+                for url, title, total in db.execute("SELECT location,title,resnum FROM past_entries WHERE resnum>0 "
+                                                   "ORDER BY updatedAt DESC LIMIT ?", (MAX_ROWS,)):
+                    record(url, title, total=total)
+    posts = profile / "post_history.sqlite"
+    if posts.is_file() and not posts.is_symlink():
+        with closing(sqlite3.connect(posts.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if {"post_thread", "post_history"}.issubset(tables):
+                thread_cols = {row[1] for row in db.execute("PRAGMA table_info(post_thread)")}
+                post_cols = {row[1] for row in db.execute("PRAGMA table_info(post_history)")}
+                if {"thread_id", "location", "title"}.issubset(thread_cols) and {"thread_id", "type", "timestamp"}.issubset(post_cols):
+                    for url, title, posted in db.execute(
+                            "SELECT t.location,t.title,MAX(p.timestamp) AS posted FROM post_history p "
+                            "JOIN post_thread t USING(thread_id) WHERE p.type='myself' AND p.timestamp>0 "
+                            "GROUP BY t.thread_id ORDER BY posted DESC LIMIT ?", (MAX_ROWS,)):
+                        record(url, title, posted=posted)
+    rows = sorted(details.values(), key=lambda row: (-row["postedAtMs"], row["url"]))[:MAX_ROWS]
+    data = {"format": "siki-haiagaru-thread-details", "version": 1,
+            "threads": sorted(rows, key=lambda row: row["url"])}
+    safe_write(exchange / DETAILS_LOCAL, json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
+
+
 def parse_thread(url: str):
     try:
         parts = urlsplit(url)
         match = THREAD_PATH.fullmatch(parts.path)
         if parts.hostname and DOMAIN.fullmatch(parts.hostname) and match:
             host = parts.hostname.lower()
-            if host.endswith((".5ch.io", ".5ch.net")):
-                site = "5ch.net"
-            elif host in {"bbs.eddibb.cc", "eddibb.cc", "jbbs.shitaraba.net", "b.2ch2.net", "v.2ch2.net", "kenmo.org"}:
-                site = {"bbs.eddibb.cc": "eddibb.cc", "jbbs.shitaraba.net": "shitaraba.net",
-                        "b.2ch2.net": "2ch2.net", "v.2ch2.net": "2ch2.net"}.get(host, host)
-            else:
-                return None
-            return site, match[2].replace("/", "."), match[3]
+            site = next((key for domain, key in SITE_SUFFIXES.items()
+                         if host == domain or host.endswith("." + domain)), None)
+            if site:
+                board = match[2].replace("/", ".")
+                return site, board, match[3]
     except ValueError:
         pass
     return None
@@ -341,7 +397,7 @@ def apply_history_and_positions(profile: Path, incoming: dict) -> int:
                                       (row["url"], row["url"].replace("https://", "http://", 1),
                                        row["url"].replace(".5ch.io/", ".5ch.net/", 1))).fetchone()
                 if existing:
-                    site, board, threadkey, old_updated = existing
+                    site, board, threadkey, _ = existing
                 resolved_keys[row["url"]] = (site, board, threadkey)
                 updated = max(row["lastOpenedAtMs"], 1)
                 if has_readpos and row["readCount"] >= 0:
@@ -446,6 +502,8 @@ def main() -> int:
     parser.add_argument("profile", type=Path)
     parser.add_argument("exchange", type=Path)
     parser.add_argument("incoming", type=Path, nargs="+")
+    parser.add_argument("--skip-history", action="store_true")
+    parser.add_argument("--skip-thread-details", action="store_true")
     args = parser.parse_args()
     try:
         if not args.profile.is_dir() or not args.exchange.is_dir():
@@ -461,7 +519,9 @@ def main() -> int:
         combined = merge_documents(remote, local)
         update_origin_state(args.exchange, local, remote)
         encoded = encode_document(combined)
-        count = apply_history_and_positions(args.profile, combined)
+        count = 0 if args.skip_history else apply_history_and_positions(args.profile, remote)
+        if not args.skip_thread_details:
+            write_thread_details(args.profile, args.exchange)
         safe_write(args.exchange / OUTPUT_NAME, encoded)
         # Favorites are added through Siki's own UI command by the plugin, never by editing bookmark.db.
         local_favorites = {r["url"] for r in local["threads"] if r["bookmarkStar"] > 0}

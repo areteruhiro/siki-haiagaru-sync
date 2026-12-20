@@ -9,7 +9,6 @@ module.exports.meta = {
 const fs = require('fs')
 const path = require('path')
 const { execFile } = require('child_process')
-const { pathToFileURL } = require('url')
 
 // -I omits the script directory. Add only the installed plugin directory.
 function pythonScript(directory, script) {
@@ -92,6 +91,9 @@ function readConfig(directory) {
     minutes,
     autoSync: config.autoSync !== false,
     syncOnStartup: config.syncOnStartup !== false,
+    importNativeHistory: config.importNativeHistory !== false,
+    showReceivedTab: config.showReceivedTab !== false,
+    sendThreadDetails: config.sendThreadDetails !== false,
     helper,
     pythonExecutable: config.pythonExecutable,
     pythonArgs: args,
@@ -135,6 +137,8 @@ function runProfileSync(directory, config, incomingFile) {
   const script = path.join(directory, 'siki_profile_sync.py')
   const args = (config.helper ? ['--worker', 'profile'] : config.pythonArgs.concat(pythonScript(directory, script))).concat([config.profileDirectory,
     config.exchangeDirectory, ...incomingFile])
+  if (config.showReceivedTab && !config.importNativeHistory) args.push('--skip-history')
+  if (!config.sendThreadDetails) args.push('--skip-thread-details')
   return new Promise((resolve, reject) => {
     execFile(config.helper || config.pythonExecutable, args, {
       cwd: directory,
@@ -150,7 +154,21 @@ function wait(milliseconds) {
   return new Promise(resolve => setTimeout(resolve, milliseconds))
 }
 
-async function importPendingFavorites(directory, electron) {
+function sikiMainWindow(electron) {
+  return electron?.BrowserWindow?.getAllWindows().find(candidate =>
+    !candidate.isDestroyed() && !candidate.webContents.isLoading() &&
+    /^file:.*[/\\]assets[/\\]index[.]html(?:$|[?#])/.test(candidate.webContents.getURL()))
+}
+
+function openSikiRecent(electron, owner) {
+  const host = sikiMainWindow(electron)
+  if (!host) return showSyncMessage(electron, owner, 'Sikiのメイン画面を開いてください。', 'info')
+  host.webContents.send('renderExecCommand', 'uri:request.active_and_reload', 'siki://recently/')
+  if (host.isMinimized()) host.restore()
+  host.focus()
+}
+
+async function importPendingFavorites(electron) {
   if (!electron || !electron.BrowserWindow) return
   const file = path.join(pluginConfig.exchangeDirectory, 'siki-pending-bookmarks.v2.json')
   let rows
@@ -166,10 +184,7 @@ async function importPendingFavorites(directory, electron) {
   for (const row of rows) {
     if (!active || typeof row.url !== 'string' || row.url.length > 2048 ||
         !Number.isInteger(row.bookmarkStar) || row.bookmarkStar < 1 || row.bookmarkStar > 5) continue
-    const window = electron.BrowserWindow.getAllWindows()
-      .find(candidate => candidate !== loginWindow && !candidate.isDestroyed() && !candidate.webContents.isLoading() &&
-        candidate.webContents.getURL().startsWith('file:') &&
-        !candidate.webContents.getURL().startsWith(pathToFileURL(directory + path.sep).href))
+    const window = sikiMainWindow(electron)
     if (!window) return
     try {
       window.webContents.send('renderExecCommand', `favorites:add.star${row.bookmarkStar}`, row.url, 1)
@@ -193,16 +208,25 @@ async function runSync(directory, config) {
   if (config.megaDirect && (!megaStorage || loginPromptOpened)) return 'login'
   running = true
   let outcome = '失敗'
+  let phase = config.megaDirect ? 'MEGA受信' : 'ローカル同期'
   try {
     if (config.megaDirect) {
       const storage = megaRuntime.Storage.fromJSON({ ...megaStorage, options: { ...megaStorage.options, keepalive: false } })
       const { syncMegaSnapshot } = require('./mega-transport')
       try {
         const result = await syncMegaSnapshot(storage, config, async incoming => {
+          phase = 'Sikiへの反映'
           await runProfileSync(directory, config, incoming)
-          await importPendingFavorites(directory, megaRuntime.electron)
+          await importPendingFavorites(megaRuntime.electron)
+          phase = 'MEGA送信'
         })
-        outcome = result.changed ? '成功' : '変更なし'
+        const host = sikiMainWindow(megaRuntime.electron)
+        if (host && result.receivedChanged && config.showReceivedTab)
+          host.webContents.send('renderExecCommand', 'tab:reload.url', null, 'siki://haiagaru-sync-received/')
+        if (host && (config.importNativeHistory || !config.showReceivedTab))
+          host.webContents.send('renderExecCommand', 'tab:reload.url', null, 'siki://recently/')
+        outcome = result.skipped ? `一部同期（読み込めないファイル ${result.skipped} 件）`
+          : result.changed ? '成功' : '変更なし'
       } finally {
         storage.api.close()
       }
@@ -219,7 +243,11 @@ async function runSync(directory, config) {
       requestMegaLogin(directory, config, true)
       return 'login'
     }
-    logFailure(config.megaDirect ? 'MEGA同期に失敗しました。設定・接続・Sikiログを確認してください。' : 'ローカル同期に失敗しました。設定とSikiログを確認してください。')
+    const category = /^(?:MEGA snapshot limits exceeded|Origin snapshot limits exceeded|MEGA (?:history|sync) download size did not match|Sync exchange (?:file format is not supported|row is invalid)|Sync thread URL is (?:invalid|outside the supported format))$/.exec(error?.message || '')?.[0]
+    const code = Number.isInteger(error?.code) ? String(error.code) :
+      /^[A-Z0-9_-]{1,30}$/.test(error?.code || '') ? error.code : ''
+    outcome = '失敗（' + [phase, category || code].filter(Boolean).join(' / ') + '）'
+    logFailure(phase + 'に失敗しました。設定・接続・Sikiログを確認してください。')
     return 'failed'
   } finally {
     running = false
@@ -227,6 +255,7 @@ async function runSync(directory, config) {
     if (outcome === '成功' || outcome === '変更なし') next.lastSuccess = next.at
     else next.lastSuccess = syncStatus?.lastSuccess || 0
     syncStatus = next
+    for (const window of historyWindows.values()) window.emit('haiagaru-sync-updated')
     try {
       const file = path.join(config.exchangeDirectory, 'siki-sync-status.v1.json')
       const temporary = file + '.' + process.pid + '.' + Date.now() + '.tmp'
@@ -327,43 +356,12 @@ function installSyncMenu(directory, config) {
     const item = {
       id: menuId,
       label: 'Siki・ChMate同期',
-      submenu: [{
-        label: '今すぐ同期',
-        click: (_entry, owner) => { void runManualSync(electron, owner, directory, config) }
-      }, {
-        label: '同期設定',
-        click: () => {
-          void openSyncSettings(electron, directory, config).catch(() => {
-            logFailure('同期設定の画面を開けませんでした。')
-          })
-        }
-      }]
+      click: (_entry, owner) => {
+        void openSyncSettings(electron, directory, config, owner).catch(() => {
+          logFailure('同期の画面を開けませんでした。')
+        })
+      }
     }
-    item.submenu.push({
-      label: '同期したスレ／板',
-      submenu: [
-        { label: '送信したスレ／板', click: () => openHistoryWindow(electron, directory, config, 'sent') },
-        { label: 'スマホ側から受信したスレ／板', click: () => openHistoryWindow(electron, directory, config, 'received') },
-        { label: '同期済み全体（出所不明を含む）', click: () => openHistoryWindow(electron, directory, config, 'all') }
-      ]
-    })
-    if (config.megaDirect) item.submenu.push({
-      label: megaStorage ? 'MEGAに再ログイン' : 'MEGAにログイン',
-      click: (_entry, owner) => {
-        if (!active) return
-        if (running) {
-          void showSyncMessage(electron, owner, '同期が終わってからMEGAにログインしてください。', 'info')
-        } else if (!requestMegaLogin(directory, config)) {
-          void showSyncMessage(electron, owner, 'MEGAログイン機能を初期化できませんでした。Sikiのログを確認してください。', 'error')
-        }
-      }
-    })
-    if (config.megaDirect) item.submenu.push({
-      label: '従来の統合ファイルを削除',
-      click: (_entry, owner) => {
-        void removeMergedHistory(electron, owner, config).catch(() => logFailure('統合ファイルの削除を完了できませんでした。'))
-      }
-    })
     const submenu = [...tools.submenu]
     const syncIndex = submenu.findIndex(action => action.command === 'sync:setting')
     submenu.splice(syncIndex + 1, 0, item)
@@ -381,7 +379,10 @@ function boardOf(url) {
     if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password ||
         parsed.port || parsed.search || parsed.hash || !parsed.hostname.includes('.')) return null
     const match = /^\/(test|bbs)\/read[.]cgi\/([A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?)\/[0-9]+\/?$/.exec(parsed.pathname)
-    if (!match || (match[1] === 'test') === match[2].includes('/')) return null
+    if (!match) return null
+    const nested = match[2].includes('/')
+    const machi = parsed.hostname === 'machi.to' || parsed.hostname.endsWith('.machi.to')
+    if ((match[1] === 'test') === nested && !(machi && !nested)) return null
     return parsed.origin + '/' + match[2] + '/'
   } catch (_error) { return null }
 }
@@ -396,34 +397,42 @@ async function openHistoryWindow(electron, directory, config, kind) {
     if (prior && !prior.isDestroyed()) {
       if (prior.isMinimized()) prior.restore()
       prior.focus()
+      prior.emit('haiagaru-sync-updated')
       return
     }
     const file = path.join(config.exchangeDirectory, files[kind])
-    let rows = [], updatedAt = 0
-    try {
-      const stat = fs.lstatSync(file)
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 8 * 1024 * 1024) throw Error('Invalid history state')
-      const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
-      if (doc.format !== 'siki-haiagaru-sync' || doc.version !== 2 ||
-          !Array.isArray(doc.threads) || doc.threads.length > 10000) throw Error('Invalid history format')
-      rows = doc.threads.flatMap(row => {
-        const board = typeof row?.url === 'string' && row.url.length <= 2048 ? boardOf(row.url) : null
-        if (!board) return []
-        return [{ url: row.url, board, title: typeof row.title === 'string' ? row.title.slice(0, 512) : '',
-          updatedAt: Math.max(Number(row.lastOpenedAtMs) || 0, Number(row.positionUpdatedAtMs) || 0),
-          star: Number(row.bookmarkStar) || 0, read: Number(row.readCount) || 0 }]
-      })
-      updatedAt = stat.mtimeMs
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error
-    }
     const win = new electron.BrowserWindow({
       width: 840, height: 640, minWidth: 500, minHeight: 400,
       title: titles[kind], show: false, autoHideMenuBar: true,
       webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: false }
     })
     historyWindows.set(kind, win)
-    const targets = new Set(rows.flatMap(row => [row.url, row.board]))
+    let targets = new Set()
+    async function refresh() {
+      let rows = [], updatedAt = 0
+      try {
+        const stat = fs.lstatSync(file)
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 8 * 1024 * 1024) throw Error('Invalid history state')
+        const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (doc.format !== 'siki-haiagaru-sync' || doc.version !== 2 ||
+            !Array.isArray(doc.threads) || doc.threads.length > 10000) throw Error('Invalid history format')
+        rows = doc.threads.flatMap(row => {
+          const board = typeof row?.url === 'string' && row.url.length <= 2048 ? boardOf(row.url) : null
+          if (!board) return []
+          return [{ url: row.url, board, title: typeof row.title === 'string' ? row.title.slice(0, 512) : '',
+            updatedAt: Math.max(Number(row.lastOpenedAtMs) || 0, Number(row.positionUpdatedAtMs) || 0),
+            star: Number(row.bookmarkStar) || 0, read: Number(row.readCount) || 0 }]
+        })
+        updatedAt = stat.mtimeMs
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+      }
+      targets = new Set(rows.flatMap(row => [row.url, row.board]))
+      await win.webContents.executeJavaScript(`window.loadSyncHistory(${JSON.stringify({ kind, title: titles[kind], rows, updatedAt, syncStatus })})`)
+    }
+    const refreshOpen = () => {
+      if (!win.isDestroyed()) void refresh().catch(() => logFailure('同期履歴を更新できませんでした。'))
+    }
     let poll
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     win.webContents.on('will-navigate', event => event.preventDefault())
@@ -433,7 +442,9 @@ async function openHistoryWindow(electron, directory, config, kind) {
     })
     try {
       await win.loadFile(path.join(directory, 'sync-history.html'))
-      await win.webContents.executeJavaScript(`window.loadSyncHistory(${JSON.stringify({ title: titles[kind], rows, updatedAt, syncStatus })})`)
+      await refresh()
+      win.on('focus', refreshOpen)
+      win.on('haiagaru-sync-updated', refreshOpen)
       win.show()
     } catch (error) {
       if (!win.isDestroyed()) win.close()
@@ -446,10 +457,7 @@ async function openHistoryWindow(electron, directory, config, kind) {
       try {
         const target = await win.webContents.executeJavaScript('window.takeHistoryTarget()')
         if (!targets.has(target)) return
-        const host = electron.BrowserWindow.getAllWindows().find(candidate =>
-          !candidate.isDestroyed() && !candidate.webContents.isLoading() &&
-          /[/\\]index[.]html(?:$|[?#])/.test(candidate.webContents.getURL()) &&
-          !candidate.webContents.getURL().startsWith(pathToFileURL(directory + path.sep).href))
+        const host = sikiMainWindow(electron)
         if (!host) {
           await showSyncMessage(electron, win, 'Sikiのメイン画面を開いてください。', 'info')
           return
@@ -475,13 +483,13 @@ function scheduleSync(directory, config) {
 }
 
 function saveSyncSettings(directory, config, values) {
-  const { intervalMinutes, autoSync, syncOnStartup } = values
+  const { intervalMinutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails } = values
   if (!Number.isInteger(intervalMinutes) || intervalMinutes < 5 || intervalMinutes > 1440 ||
-      typeof autoSync !== 'boolean' || typeof syncOnStartup !== 'boolean') {
+      [autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails].some(value => typeof value !== 'boolean')) {
     throw new RangeError('Invalid sync schedule')
   }
   const saved = readConfigFile(directory)
-  const text = JSON.stringify({ ...saved, intervalMinutes, autoSync, syncOnStartup }, null, 2) + '\n'
+  const text = JSON.stringify({ ...saved, intervalMinutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails }, null, 2) + '\n'
   if (Buffer.byteLength(text) > 16 * 1024) throw new Error('Sync config is too large')
   const file = path.join(directory, 'sync-config.json')
   const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
@@ -492,11 +500,13 @@ function saveSyncSettings(directory, config, values) {
     try { fs.unlinkSync(temporary) } catch (_ignored) {}
   }
   const timerChanged = intervalMinutes !== config.minutes || autoSync !== config.autoSync
-  Object.assign(config, { minutes: intervalMinutes, autoSync, syncOnStartup })
+  const sendToNativeHistory = (!showReceivedTab || importNativeHistory) && config.showReceivedTab && !config.importNativeHistory
+  Object.assign(config, { minutes: intervalMinutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails })
   if (timerChanged) scheduleSync(directory, config)
+  if (sendToNativeHistory) void runSync(directory, config)
 }
 
-async function openSyncSettings(electron, directory, config) {
+async function openSyncSettings(electron, directory, config, owner) {
   if (!active) return
   if (settingsWindow && !settingsWindow.isDestroyed()) {
     if (settingsWindow.isMinimized()) settingsWindow.restore()
@@ -504,13 +514,14 @@ async function openSyncSettings(electron, directory, config) {
     return
   }
   const win = new electron.BrowserWindow({
-    width: 480,
-    height: 450,
-    minWidth: 400,
-    minHeight: 390,
+    width: 515,
+    height: 790,
+    minWidth: 410,
+    minHeight: 510,
+    parent: owner && !owner.isDestroyed() ? owner : sikiMainWindow(electron),
     show: false,
     autoHideMenuBar: true,
-    title: 'Siki・ChMate 同期設定',
+    title: 'Siki・ChMate同期',
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: false }
   })
   settingsWindow = win
@@ -523,9 +534,11 @@ async function openSyncSettings(electron, directory, config) {
   })
   try {
     await win.loadFile(path.join(directory, 'sync-settings.html'))
-    const { minutes, autoSync, syncOnStartup } = config
+    const { minutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails } = config
     await win.webContents.executeJavaScript(`window.loadSyncSettings(${JSON.stringify({
-      intervalMinutes: minutes, autoSync, syncOnStartup
+      intervalMinutes: minutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails,
+      megaDirect: config.megaDirect,
+      loggedIn: Boolean(megaStorage), syncStatus
     })})`)
     win.show()
   } catch (error) {
@@ -537,11 +550,43 @@ async function openSyncSettings(electron, directory, config) {
     if (!active || win.isDestroyed() || polling) return
     polling = true
     try {
-      const values = await win.webContents.executeJavaScript('window.takeSyncSettings()')
-      if (!values || !active || win.isDestroyed()) return
+      const request = await win.webContents.executeJavaScript('window.takeSyncSettings()')
+      if (!request || !active || win.isDestroyed()) return
+      switch (request.action) {
+        case 'sync':
+          await runManualSync(electron, win, directory, config)
+          if (!win.isDestroyed()) await win.webContents.executeJavaScript(`window.setSyncResult(${JSON.stringify(syncStatus)})`)
+          return
+        case 'login':
+          if (config.megaDirect && !running && requestMegaLogin(directory, config)) return
+          await showSyncMessage(electron, win, '同期が終わってからMEGAにログインしてください。', 'info')
+          return
+        case 'delete':
+          if (config.megaDirect) await removeMergedHistory(electron, win, config)
+          return
+        case 'sent': case 'received': case 'all':
+          await openHistoryWindow(electron, directory, config, request.action)
+          return
+        case 'received-tab': {
+          const host = sikiMainWindow(electron)
+          if (config.showReceivedTab && host) {
+            host.webContents.send('renderExecCommand', 'uri:request.active_and_reload', 'siki://haiagaru-sync-received/')
+            if (host.isMinimized()) host.restore()
+            host.focus()
+          }
+          return
+        }
+        case 'recent':
+          openSikiRecent(electron, win)
+          return
+        case 'save':
+          break
+        default:
+          return
+      }
       let error = ''
       try {
-        saveSyncSettings(directory, config, values)
+        saveSyncSettings(directory, config, request.values)
       } catch (failure) {
         error = failure instanceof RangeError ? '同期間隔は5〜1440分の整数で指定してください。'
           : '設定を保存できませんでした。プラグインのフォルダを確認してください。'

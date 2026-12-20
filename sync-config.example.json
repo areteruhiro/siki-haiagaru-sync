@@ -9,5 +9,8 @@
   "intervalMinutes": 10,
   "autoSync": true,
   "syncOnStartup": true,
+  "importNativeHistory": true,
+  "showReceivedTab": true,
+  "sendThreadDetails": true,
   "megaDirect": true
 }

@@ -57,6 +57,11 @@
     status.textContent = (data.updatedAt ? '記録更新 ' + new Date(data.updatedAt).toLocaleString('ja-JP')
       : '更新後の同期記録はまだありません。') +
       (state ? '　最終同期結果 ' + state.result + '（' + new Date(state.at).toLocaleString('ja-JP') + '）' : '')
+    if (!rows.length && data.kind === 'sent') {
+      status.textContent += '　出所の記録開始後にSikiで閲覧・既読位置・お気に入りを更新し、同期が完了するとここに表示されます。'
+    } else if (!rows.length && data.kind === 'received') {
+      status.textContent += '　スマホ由来の記録をまだ受信していません。従来の統合データは同期済み全体で確認できます。'
+    }
     render()
   }
   window.takeHistoryTarget = () => { const target = pending; pending = null; return target }
