@@ -17,6 +17,8 @@ const SYNC_LOCAL_NAME = 'siki-sync-data.v2.json'
 const ORIGIN_NAME = /^haiagaru-siki-origin-(pc|phone)-([a-f0-9]{32})-([0-9]{13})-[a-f0-9]{4}[.]v1[.]json$/
 const DETAILS_NAME = /^haiagaru-siki-details-pc-([a-f0-9]{32})-([0-9]{13})-[a-f0-9]{4}[.]v1[.]json$/
 const DETAILS_LOCAL = 'siki-thread-details.v1.json'
+const PHONE_DETAILS_NAME = /^haiagaru-siki-details-phone-([a-f0-9]{32})-([0-9]{13})-[a-f0-9]{4}[.]v1[.]json$/
+const PHONE_POSTS = 'siki-phone-posts.v1.json'
 const ORIGIN_LOCAL = 'siki-origin-local.v1.json'
 const ORIGIN_SENT = 'siki-origin-sent.v1.json'
 const ORIGIN_RECEIVED = 'siki-origin-received.v1.json'
@@ -136,12 +138,53 @@ async function readRemoteSync(file) {
 }
 
 function safeLocalFile(directory, name) {
-  if (!/^(?:siki-reading-history[.]v1[.]json|chmate-reading-history(?:-[0-9]{13})?[.]v1[.]json|siki-sync-data[.]v2[.]json|siki-sync-input(?:-[0-9]+)?[.]v2[.]json|siki-origin-(?:local|sent|received)[.]v1[.]json|siki-thread-details[.]v1[.]json)$/.test(name)) {
+  if (name !== PHONE_POSTS && !/^(?:siki-reading-history[.]v1[.]json|chmate-reading-history(?:-[0-9]{13})?[.]v1[.]json|siki-sync-data[.]v2[.]json|siki-sync-input(?:-[0-9]+)?[.]v2[.]json|siki-origin-(?:local|sent|received)[.]v1[.]json|siki-thread-details[.]v1[.]json)$/.test(name)) {
     throw new Error('Unexpected local history filename')
   }
   const destination = path.join(directory, name)
   if (path.dirname(destination) !== path.resolve(directory)) throw new Error('Unsafe local history path')
   return destination
+}
+
+function parsePhonePosts(contents) {
+  const doc = JSON.parse(contents.toString('utf8'))
+  if (doc?.format !== 'siki-haiagaru-thread-details' || doc.version !== 1 ||
+      !Array.isArray(doc.threads) || doc.threads.length > MAX_ROWS) throw Error('Invalid phone post history')
+  const snapshot = { format: SYNC_FORMAT, version: SYNC_VERSION, threads: doc.threads.map(row => {
+    if (!row || !Number.isSafeInteger(row.postedAtMs) || row.postedAtMs <= 0 || row.postedAtMs > 253402300799999)
+      throw Error('Invalid phone post date')
+    return { url: row.url, title: row.title, lastOpenedAtMs: row.postedAtMs,
+      bookmarkStar: 0, readCount: -1, positionUpdatedAtMs: 0 }
+  }) }
+  return validateSyncDocument(Buffer.from(JSON.stringify(snapshot), 'utf8'))
+}
+
+async function receivePhonePosts(folder, directory) {
+  const selected = new Map()
+  for (const file of folder.children || []) {
+    const device = PHONE_DETAILS_NAME.exec(file.name)?.[1]
+    if (!device || file.directory) continue
+    if (!selected.has(device) || file.name > selected.get(device).name) selected.set(device, file)
+  }
+  if (!selected.size) return false
+  if (selected.size > 32) throw Error('Too many phone post history files')
+  const documents = []
+  for (const file of selected.values()) {
+    if (!Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_EXCHANGE_BYTES)
+      throw Error('Invalid phone post history size')
+    const data = await file.downloadBuffer({ forceHttps: true, maxConnections: 1 })
+    if (data.length !== file.size) throw Error('Incomplete phone post history')
+    documents.push(parsePhonePosts(data))
+  }
+  const merged = mergeOriginDocuments(documents)
+  const target = safeLocalFile(directory, PHONE_POSTS)
+  const prior = fs.lstatSync(target, { throwIfNoEntry: false })
+  if (prior?.isFile() && !prior.isSymbolicLink() && prior.size <= MAX_EXCHANGE_BYTES) {
+    try { if (syncDigest(fs.readFileSync(target)) === syncDigest(merged)) return false }
+    catch (_error) { /* Replace a malformed cache with the verified download. */ }
+  }
+  replaceLocalFile(directory, PHONE_POSTS, merged)
+  return true
 }
 
 function replaceLocalFile(directory, name, contents) {
@@ -408,6 +451,8 @@ async function syncMegaSnapshot(storage, config, runLocalRefresh) {
   if (config.sendThreadDetails !== false) {
     changed = await syncThreadDetails(folder, config.exchangeDirectory, state.device) || changed
   }
+  try { changed = await receivePhonePosts(folder, config.exchangeDirectory) || changed }
+  catch (_error) { skipped++ }
   return { changed: changed || receivedChanged, receivedChanged, skipped }
 }
 
@@ -432,4 +477,4 @@ async function deleteMergedSnapshots(storage, config) {
   return deleted
 }
 
-module.exports = { syncMegaSnapshot, mergeOriginDocuments, buildReceivedPhoneDocument, deleteMergedSnapshots }
+module.exports = { syncMegaSnapshot, mergeOriginDocuments, buildReceivedPhoneDocument, deleteMergedSnapshots, parsePhonePosts }

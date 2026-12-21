@@ -1,6 +1,6 @@
 {
   "name": "siki-haiagaru-sync",
-  "version": "1.4.0-beta.1",
+  "version": "1.4.0-beta.2",
   "description": "Siki and ChMate thread history, favorites and read-position sync through MEGA",
   "main": "index.js",
   "scripts": {

@@ -389,9 +389,9 @@ function boardOf(url) {
 
 async function openHistoryWindow(electron, directory, config, kind) {
   try {
-    const titles = { sent: '送信したスレ／板', received: 'スマホ側から受信したスレ／板',
+    const titles = { sent: '送信したスレ／板', received: 'スマホ側から受信したスレ／板', posts: 'スマホから受信した書き込み履歴',
       all: '同期済み全体（出所不明を含む）' }
-    const files = { sent: 'siki-origin-sent.v1.json', received: 'siki-origin-received.v1.json',
+    const files = { sent: 'siki-origin-sent.v1.json', received: 'siki-origin-received.v1.json', posts: 'siki-phone-posts.v1.json',
       all: 'siki-sync-data.v2.json' }
     const prior = historyWindows.get(kind)
     if (prior && !prior.isDestroyed()) {
@@ -564,7 +564,7 @@ async function openSyncSettings(electron, directory, config, owner) {
         case 'delete':
           if (config.megaDirect) await removeMergedHistory(electron, win, config)
           return
-        case 'sent': case 'received': case 'all':
+        case 'sent': case 'received': case 'all': case 'posts':
           await openHistoryWindow(electron, directory, config, request.action)
           return
         case 'received-tab': {

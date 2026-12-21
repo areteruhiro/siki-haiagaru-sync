@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
 
-const { buildReceivedPhoneDocument } = require('./mega-transport')
+const { buildReceivedPhoneDocument, parsePhonePosts } = require('./mega-transport')
 
 function snapshot(threads) {
   return Buffer.from(JSON.stringify({
@@ -22,6 +22,18 @@ function snapshot(threads) {
 function receivedIds(result) {
   return JSON.parse(result.document.toString('utf8')).threads.map(row => row.url.split('/').at(-2))
 }
+
+test('phone posting history displays the post time and excludes private post fields', () => {
+  const source = Buffer.from(JSON.stringify({ format: 'siki-haiagaru-thread-details', version: 1, threads: [
+    { url: 'https://example.org/test/read.cgi/board/100001/', title: 'Thread',
+      postedAtMs: 1797770000000, responseCount: 9, body: 'private' }
+  ] }))
+  const [row] = parsePhonePosts(source).threads
+  assert.equal(row.lastOpenedAtMs, 1797770000000)
+  assert.equal(row.readCount, -1)
+  assert.equal(Object.hasOwn(row, 'body'), false)
+  assert.throws(() => parsePhonePosts(Buffer.from(source.toString().replace('1797770000000', '0'))))
+})
 
 test('merged snapshots stay out of the phone-only view; explicit phone origins are shown', () => {
   const legacyMerged = new Map([
