@@ -150,6 +150,19 @@ function runProfileSync(directory, config, incomingFile) {
   })
 }
 
+function runNativePostImport(directory, config) {
+  const args = config.helper ? ['--worker', 'phone-posts'] : config.pythonArgs.concat([
+    '-c', 'import sys; sys.path.insert(0, sys.argv.pop(1)); from siki_profile_sync import main_phone_posts; sys.exit(main_phone_posts())',
+    directory
+  ])
+  args.push(config.profileDirectory, config.exchangeDirectory)
+  return new Promise((resolve, reject) => {
+    execFile(config.helper || config.pythonExecutable, args, {
+      cwd: directory, shell: false, windowsHide: true, timeout: 120000, maxBuffer: 256 * 1024
+    }, error => error ? reject(error) : resolve())
+  })
+}
+
 function wait(milliseconds) {
   return new Promise(resolve => setTimeout(resolve, milliseconds))
 }
@@ -225,8 +238,18 @@ async function runSync(directory, config) {
           host.webContents.send('renderExecCommand', 'tab:reload.url', null, 'siki://haiagaru-sync-received/')
         if (host && (config.importNativeHistory || !config.showReceivedTab))
           host.webContents.send('renderExecCommand', 'tab:reload.url', null, 'siki://recently/')
-        outcome = result.skipped ? `一部同期（読み込めないファイル ${result.skipped} 件）`
-          : result.changed ? '成功' : '変更なし'
+        let nativePostFailed = false
+        if (fs.existsSync(path.join(config.exchangeDirectory, 'siki-phone-posts.v1.json'))) {
+          try {
+            await runNativePostImport(directory, config)
+            if (host && !host.isDestroyed())
+              host.webContents.send('renderExecCommand', 'tab:reload.url', null, 'siki://posted/')
+          } catch (_error) { nativePostFailed = true }
+        }
+        const issues = []
+        if (result.skipped) issues.push(`読み込めないファイル ${result.skipped} 件`)
+        if (nativePostFailed) issues.push('標準の書き込み一覧への反映に失敗')
+        outcome = issues.length ? `一部同期（${issues.join('、')}）` : result.changed ? '成功' : '変更なし'
       } finally {
         storage.api.close()
       }
@@ -579,6 +602,15 @@ async function openSyncSettings(electron, directory, config, owner) {
         case 'recent':
           openSikiRecent(electron, win)
           return
+        case 'posted': {
+          const host = sikiMainWindow(electron)
+          if (host) {
+            host.webContents.send('renderExecCommand', 'uri:request.active_and_reload', 'siki://posted/')
+            if (host.isMinimized()) host.restore()
+            host.focus()
+          }
+          return
+        }
         case 'save':
           break
         default:

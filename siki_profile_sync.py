@@ -311,6 +311,8 @@ SITE_SUFFIXES = {
 
 
 DETAILS_LOCAL = "siki-thread-details.v1.json"
+PHONE_POSTS_LOCAL = "siki-phone-posts.v1.json"
+PHONE_POST_MARKER = "haiagaru-sync:phone-post-summary:v1"
 
 
 def write_thread_details(profile: Path, exchange: Path) -> None:
@@ -343,10 +345,12 @@ def write_thread_details(profile: Path, exchange: Path) -> None:
                 thread_cols = {row[1] for row in db.execute("PRAGMA table_info(post_thread)")}
                 post_cols = {row[1] for row in db.execute("PRAGMA table_info(post_history)")}
                 if {"thread_id", "location", "title"}.issubset(thread_cols) and {"thread_id", "type", "timestamp"}.issubset(post_cols):
+                    phone_filter = "AND (p.seq IS NULL OR p.seq<>?) " if "seq" in post_cols else ""
+                    params = (PHONE_POST_MARKER, MAX_ROWS) if phone_filter else (MAX_ROWS,)
                     for url, title, posted in db.execute(
                             "SELECT t.location,t.title,MAX(p.timestamp) AS posted FROM post_history p "
                             "JOIN post_thread t USING(thread_id) WHERE p.type='myself' AND p.timestamp>0 "
-                            "GROUP BY t.thread_id ORDER BY posted DESC LIMIT ?", (MAX_ROWS,)):
+                            f"{phone_filter}GROUP BY t.thread_id ORDER BY posted DESC LIMIT ?", params):
                         record(url, title, posted=posted)
     rows = sorted(details.values(), key=lambda row: (-row["postedAtMs"], row["url"]))[:MAX_ROWS]
     data = {"format": "siki-haiagaru-thread-details", "version": 1,
@@ -368,6 +372,71 @@ def parse_thread(url: str):
     except ValueError:
         pass
     return None
+
+
+def apply_phone_post_history(profile: Path, snapshot: dict) -> int:
+    """Add a thread summary to Siki's posted list without inventing a reply number or body."""
+    incoming = [row for row in snapshot["threads"] if row["lastOpenedAtMs"] > 0 and parse_thread(row["url"])]
+    if not incoming:
+        return 0
+    database = profile / "post_history.sqlite"
+    if not database.is_file() or database.is_symlink():
+        raise ValueError("Siki post history database is unavailable")
+    with closing(sqlite3.connect(database, timeout=10)) as db, db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        applied = 0
+        for row in incoming:
+            site, board, thread = parse_thread(row["url"])
+            posted = row["lastOpenedAtMs"]
+            recorded = db.execute(
+                "SELECT ph.pk,ph.seq,ph.timestamp FROM post_history ph JOIN post_thread pt USING(thread_id) "
+                "WHERE pt.site=? AND pt.board=? AND pt.thread=? AND ph.type='myself' "
+                "ORDER BY ph.timestamp DESC LIMIT 1", (site, board, thread)).fetchone()
+            if recorded and (recorded[2] or 0) >= posted:
+                continue
+            thread_row = db.execute(
+                "SELECT thread_id FROM post_thread WHERE site=? AND board=? AND thread=? AND workspaceid IS NULL",
+                (site, board, thread)).fetchone()
+            if thread_row:
+                thread_id = thread_row[0]
+            else:
+                thread_id = db.execute(
+                    "INSERT INTO post_thread(site,board,thread,title,location,createdAt,updatedAt) VALUES (?,?,?,?,?,?,?)",
+                    (site, board, thread, row["title"], row["url"], posted, posted)).lastrowid
+            slot = db.execute(
+                "SELECT pk,seq FROM post_history WHERE thread_id=? AND type='myself' AND an IS NULL",
+                (thread_id,)).fetchone()
+            if slot:
+                if slot[1] == PHONE_POST_MARKER:
+                    applied += db.execute(
+                        "UPDATE post_history SET timestamp=?,updatedAt=? WHERE pk=? AND COALESCE(timestamp,0)<?",
+                        (posted, posted, slot[0], posted)).rowcount
+                continue
+            applied += db.execute(
+                "INSERT INTO post_history(thread_id,type,seq,timestamp,createdAt,updatedAt) VALUES (?,'myself',?,?,?,?)",
+                (thread_id, PHONE_POST_MARKER, posted, posted, posted)).rowcount
+        return applied
+
+
+def main_phone_posts() -> int:
+    parser = argparse.ArgumentParser(description="スマホから受信した書き込み情報をSikiの標準一覧に反映します")
+    parser.add_argument("profile", type=Path)
+    parser.add_argument("exchange", type=Path)
+    args = parser.parse_args()
+    source = args.exchange / PHONE_POSTS_LOCAL
+    try:
+        if source.is_symlink():
+            raise ValueError("invalid phone post cache")
+        if not source.is_file():
+            return 0
+        with source.open("rb") as stream:
+            snapshot = normalize_document(stream.read(MAX_INPUT_BYTES + 1))
+        apply_phone_post_history(args.profile, snapshot)
+    except (ValueError, OSError, sqlite3.Error, RecursionError):
+        parser.exit(2, "Sikiの標準書き込み履歴への反映に失敗しました。\n")
+    return 0
 
 
 def apply_history_and_positions(profile: Path, incoming: dict) -> int:

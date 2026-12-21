@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from siki_profile_sync import (
-    FORMAT, ORIGIN_LOCAL, ORIGIN_STATE, apply_history_and_positions,
+    FORMAT, ORIGIN_LOCAL, ORIGIN_STATE, PHONE_POST_MARKER, apply_history_and_positions, apply_phone_post_history,
     normalize_document, read_profile, update_origin_state, write_thread_details,
 )
 
@@ -22,6 +22,35 @@ def entry(n, opened=0, star=0, read=-1, position=0):
 
 
 class OriginTest(unittest.TestCase):
+    def test_phone_posts_appear_in_siki_native_list_without_echo_or_duplicate(self):
+        with tempfile.TemporaryDirectory() as temp:
+            profile = Path(temp)
+            phone = dict(entry(7, opened=210), url="https://egg.5ch.io/test/read.cgi/software/7/")
+            with closing(sqlite3.connect(profile / "post_history.sqlite")) as db, db:
+                db.executescript("""
+                    CREATE TABLE post_thread(thread_id INTEGER PRIMARY KEY, site TEXT, board TEXT, thread TEXT,
+                        title TEXT, location TEXT, workspaceid INTEGER, createdAt INTEGER, updatedAt INTEGER);
+                    CREATE UNIQUE INDEX thread_key ON post_thread(site,board,thread,ifnull(workspaceid,-1));
+                    CREATE TABLE post_history(pk INTEGER PRIMARY KEY, thread_id INTEGER REFERENCES post_thread(thread_id),
+                        type TEXT, an INTEGER, seq TEXT, timestamp INTEGER, body TEXT, createdAt INTEGER, updatedAt INTEGER);
+                    CREATE UNIQUE INDEX reply_key ON post_history(thread_id,type,ifnull(an,-1));
+                    INSERT INTO post_thread VALUES (1,'5ch.net','software','7','Siki title',
+                        'https://egg.5ch.io/test/read.cgi/software/7/',NULL,100,100);
+                    INSERT INTO post_history VALUES (1,1,'myself',5,NULL,100,'local body',100,100);
+                """)
+            self.assertEqual(apply_phone_post_history(profile, state(phone)), 1)
+            self.assertEqual(apply_phone_post_history(profile, state(phone)), 0)
+            self.assertEqual(apply_phone_post_history(profile, state(dict(phone, lastOpenedAtMs=310))), 1)
+            with closing(sqlite3.connect(profile / "post_history.sqlite")) as db:
+                results = db.execute("SELECT t.title,p.seq,p.timestamp,p.an,p.body FROM post_history p "
+                                     "JOIN post_thread t USING(thread_id) WHERE p.type='myself' "
+                                     "ORDER BY p.timestamp DESC").fetchall()
+            self.assertEqual(results, [("Siki title", PHONE_POST_MARKER, 310, None, None),
+                                       ("Siki title", None, 100, 5, "local body")])
+            write_thread_details(profile, profile)
+            native = json.loads((profile / "siki-thread-details.v1.json").read_text(encoding="utf-8"))
+            self.assertEqual(native["threads"][0]["postedAtMs"], 100)
+
     def test_legacy_baseline_and_remote_echo(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
