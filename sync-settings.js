@@ -15,10 +15,25 @@
     syncResponseCounts: document.getElementById('sync-response-counts')
   }
   const receivedButton = document.querySelector('[data-action="received-tab"]')
+  const syncButton = document.querySelector('[data-action="sync"]')
+  const deleteButton = document.querySelector('[data-action="delete"]')
   const save = document.getElementById('save-settings')
   const status = document.getElementById('status')
   const lastSync = document.getElementById('last-sync')
-  let pending
+  const pending = []
+  let syncing = false
+
+  function enqueue(request, button) {
+    if (pending.length >= 16) {
+      status.textContent = '操作が混み合っています。少し待ってからもう一度お試しください。'
+      return false
+    }
+    pending.push(request)
+    if (button) button.disabled = true
+    status.textContent = request.action === 'sync' ? '同期を開始しています…'
+      : (button?.textContent.trim() || '操作') + 'を受け付けました。'
+    return true
+  }
 
   function showHistoryDestination() {
     nativeHistory.disabled = !receivedTab.checked
@@ -27,7 +42,27 @@
   receivedTab.addEventListener('change', showHistoryDestination)
 
   for (const button of document.querySelectorAll('button[data-action]')) {
-    button.addEventListener('click', () => { pending = { action: button.dataset.action } })
+    button.addEventListener('click', () => enqueue({ action: button.dataset.action },
+      button.dataset.action === 'sync' || button.dataset.action === 'delete' ? button : null))
+  }
+
+  window.syncSettingsActionFinished = (action, message = '') => {
+    if (action === 'sync') syncButton.disabled = syncing
+    if (action === 'delete') deleteButton.disabled = false
+    if (message) status.textContent = message
+  }
+
+  window.setSyncProcessing = (isRunning, state) => {
+    syncing = Boolean(isRunning)
+    if (isRunning) {
+      syncButton.textContent = '同期中…'
+      syncButton.disabled = true
+      status.textContent = '同期中です。一覧を開く操作は続けて行えます。'
+    } else {
+      syncButton.textContent = '今すぐ同期'
+      syncButton.disabled = false
+      window.setSyncResult(state)
+    }
   }
 
   window.setSyncResult = state => {
@@ -38,14 +73,15 @@
   form.addEventListener('submit', event => {
     event.preventDefault()
     if (save.disabled) return
-    pending = { action: 'save', values: {
+    const queued = enqueue({ action: 'save', values: {
       intervalMinutes: interval.valueAsNumber,
       autoSync: auto.checked,
       syncOnStartup: startup.checked,
       importNativeHistory: nativeHistory.checked,
       showReceivedTab: receivedTab.checked,
       ...Object.fromEntries(Object.entries(syncItems).map(([key, element]) => [key, element.checked]))
-    } }
+    } })
+    if (!queued) return
     save.disabled = true
     status.textContent = ''
   })
@@ -64,12 +100,10 @@
     login.hidden = !settings.megaDirect
     login.textContent = settings.loggedIn ? 'MEGAに再ログイン' : 'MEGAにログイン'
     document.querySelector('[data-action="delete"]').hidden = !settings.megaDirect
-    window.setSyncResult(settings.syncStatus)
+    window.setSyncProcessing(settings.syncing, settings.syncStatus)
   }
   window.takeSyncSettings = () => {
-    const values = pending
-    pending = null
-    return values
+    return pending.shift() || null
   }
   window.syncSettingsSaved = error => {
     status.dataset.error = String(Boolean(error))
