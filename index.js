@@ -251,6 +251,7 @@ async function runSync(directory, config) {
   if (running) return 'running'
   if (config.megaDirect && (!megaStorage || loginPromptOpened)) return 'login'
   running = true
+  updateSettingsSyncState()
   let outcome = '失敗'
   let phase = config.megaDirect ? 'MEGA受信' : 'ローカル同期'
   try {
@@ -324,7 +325,14 @@ async function runSync(directory, config) {
       try { fs.renameSync(temporary, file) }
       finally { try { fs.unlinkSync(temporary) } catch (_error) {} }
     } catch (_error) { logFailure('同期状況を保存できませんでした。') }
+    updateSettingsSyncState()
   }
+}
+
+function updateSettingsSyncState() {
+  if (!settingsWindow || settingsWindow.isDestroyed()) return
+  const state = JSON.stringify(syncStatus)
+  void settingsWindow.webContents.executeJavaScript(`window.setSyncProcessing(${running}, ${state})`).catch(() => {})
 }
 
 function requestMegaLogin(directory, config, startSync = false) {
@@ -348,8 +356,8 @@ function requestMegaLogin(directory, config, startSync = false) {
 
 async function runManualSync(electron, owner, directory, config) {
   const result = await runSync(directory, config)
-  if (!active || result === 'inactive') return
-  if (result === 'login' && requestMegaLogin(directory, config, true)) return
+  if (!active || result === 'inactive') return result
+  if (result === 'login' && requestMegaLogin(directory, config, true)) return result
   const messages = {
     success: '同期が完了しました。',
     running: '同期はすでに実行中です。',
@@ -357,6 +365,14 @@ async function runManualSync(electron, owner, directory, config) {
     failed: '同期に失敗しました。設定・接続・Sikiのログを確認してください。'
   }
   await showSyncMessage(electron, owner, messages[result], result === 'success' || result === 'running' ? 'info' : 'error')
+  return result
+}
+
+function finishSettingsAction(win, action, message) {
+  if (!win || win.isDestroyed()) return
+  void win.webContents.executeJavaScript(
+    `window.syncSettingsActionFinished(${JSON.stringify(action)}, ${JSON.stringify(message || '')})`
+  ).catch(() => {})
 }
 
 async function showSyncMessage(electron, owner, message, type) {
@@ -606,7 +622,7 @@ async function openSyncSettings(electron, directory, config, owner) {
       intervalMinutes: minutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails,
       ...Object.fromEntries(Object.keys(SYNC_ITEM_DEFAULTS).map(key => [key, config[key]])),
       megaDirect: config.megaDirect,
-      loggedIn: Boolean(megaStorage), syncStatus
+      loggedIn: Boolean(megaStorage), syncStatus, syncing: running
     })})`)
     win.show()
   } catch (error) {
@@ -622,15 +638,22 @@ async function openSyncSettings(electron, directory, config, owner) {
       if (!request || !active || win.isDestroyed()) return
       switch (request.action) {
         case 'sync':
-          await runManualSync(electron, win, directory, config)
-          if (!win.isDestroyed()) await win.webContents.executeJavaScript(`window.setSyncResult(${JSON.stringify(syncStatus)})`)
+          void runManualSync(electron, win, directory, config).then(result => {
+            finishSettingsAction(win, 'sync', result === 'success' ? '同期が完了しました。'
+              : result === 'running' ? '同期はすでに実行中です。'
+                : result === 'login' ? 'MEGAログインを開始しました。'
+                  : result === 'failed' ? '同期に失敗しました。ログを確認してください。' : '')
+          }).catch(() => finishSettingsAction(win, 'sync', '同期に失敗しました。ログを確認してください。'))
           return
         case 'login':
           if (config.megaDirect && !running && requestMegaLogin(directory, config)) return
           await showSyncMessage(electron, win, '同期が終わってからMEGAにログインしてください。', 'info')
           return
         case 'delete':
-          if (config.megaDirect) await removeMergedHistory(electron, win, config)
+          if (config.megaDirect) {
+            void removeMergedHistory(electron, win, config).then(() => finishSettingsAction(win, 'delete', ''))
+              .catch(() => finishSettingsAction(win, 'delete', '統合ファイルの削除に失敗しました。'))
+          } else finishSettingsAction(win, 'delete', '')
           return
         case 'sent': case 'received': case 'all': case 'posts':
           await openHistoryWindow(electron, directory, config, request.action)
@@ -657,24 +680,44 @@ async function openSyncSettings(electron, directory, config, owner) {
           return
         }
         case 'save':
-          break
+          if (running) {
+            statusForWindow(win, '同期が終わってから設定を保存します。')
+            void waitForSyncToFinish().then(() => saveSettingsRequest(win, directory, config, request))
+            return
+          }
+          await saveSettingsRequest(win, directory, config, request)
+          return
         default:
           return
       }
-      let error = ''
-      try {
-        saveSyncSettings(directory, config, request.values)
-      } catch (failure) {
-        error = failure instanceof RangeError ? '同期間隔は5〜1440分の整数で指定してください。'
-          : '設定を保存できませんでした。プラグインのフォルダを確認してください。'
-      }
-      await win.webContents.executeJavaScript(`window.syncSettingsSaved(${JSON.stringify(error)})`)
     } catch (_error) {
       // The settings window can be closed while it is being polled.
     } finally {
       polling = false
     }
   }, 250)
+}
+
+function statusForWindow(win, message) {
+  if (!win || win.isDestroyed()) return
+  void win.webContents.executeJavaScript(`document.getElementById('status').textContent = ${JSON.stringify(message)}`).catch(() => {})
+}
+
+async function waitForSyncToFinish() {
+  while (active && running) await wait(250)
+}
+
+async function saveSettingsRequest(win, directory, config, request) {
+  let error = ''
+  try {
+    if (!active) return
+    saveSyncSettings(directory, config, request.values)
+  } catch (failure) {
+    error = failure instanceof RangeError ? '同期間隔は5〜1440分の整数で指定してください。'
+      : '設定を保存できませんでした。プラグインのフォルダを確認してください。'
+  }
+  if (!win || win.isDestroyed()) return
+  await win.webContents.executeJavaScript(`window.syncSettingsSaved(${JSON.stringify(error)})`).catch(() => {})
 }
 
 function safeStorageCanPersist(safeStorage) {
