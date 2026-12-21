@@ -14,13 +14,15 @@ import threading
 
 
 PLUGIN = 'siki-haiagaru-sync'
+RECEIVED_SITE = 'gpbc-plugin-haiagaru-sync-received'
 WORKER = 'siki-sync-worker.exe' if sys.platform == 'win32' else 'siki-sync-worker'
 PLUGIN_FILES = (
     'index.js', 'package.json', 'package-lock.json', 'README.md', 'docs',
+    'test_mega_transport.js',
     'sync-settings.html', 'sync-settings.js', 'sync-history.html', 'sync-history.js', 'sync-history.css',
     'mega-login.html', 'mega-login.css', 'mega-login.js', 'mega-transport.js',
     'siki_export.py', 'siki_open.py', 'siki_periodic.py', 'siki_profile_sync.py',
-    'sync-config.example.json',
+    'sync-config.example.json', RECEIVED_SITE,
 )
 SAVED_STATE = (
     '.siki-haiagaru-mega-session.v1.enc', '.siki-haiagaru-mega-credentials.v1.enc',
@@ -68,6 +70,10 @@ def install(profile: Path, plugins: Path, exchange: Path, minutes: int, source: 
         raise ValueError('同期間隔は5〜1440分で指定してください。')
     if exchange in (profile, plugins, target) or exchange.is_relative_to(plugins) or target.is_relative_to(exchange):
         raise ValueError('同期の作業フォルダには、プラグインと別のフォルダを指定してください。')
+    site = plugins / RECEIVED_SITE
+    if is_link(site) or site.exists() and (not site.is_dir() or not (site / 'package.json').is_file()
+            or json.loads((site / 'package.json').read_text(encoding='utf-8')).get('name') != RECEIVED_SITE):
+        raise ValueError('同期受信スレ一覧の配置先を確認してください。')
     if is_link(target) or target.exists() and not target.is_dir():
         raise ValueError('プラグインの配置先を確認してください。')
     if target.exists():
@@ -85,6 +91,8 @@ def install(profile: Path, plugins: Path, exchange: Path, minutes: int, source: 
         staged.mkdir()
         for name in PLUGIN_FILES:
             origin = source / name
+            if name == RECEIVED_SITE and not origin.is_dir():
+                origin = source.parent / RECEIVED_SITE
             if origin.is_dir():
                 shutil.copytree(origin, staged / name)
             else:
@@ -104,7 +112,9 @@ def install(profile: Path, plugins: Path, exchange: Path, minutes: int, source: 
             'intervalMinutes': minutes, 'megaDirect': True,
         }
         previous_config = installed_config(plugins)
-        for key in ('autoSync', 'syncOnStartup'):
+        for key in ('autoSync', 'syncOnStartup', 'importNativeHistory', 'showReceivedTab', 'sendThreadDetails',
+                    'syncReadingHistory', 'syncThreadFavorites', 'syncReadPosition', 'syncPostHistory', 'syncResponseCounts', 'sendPostDetails',
+                    'sendResponseCounts', 'receivePostHistory', 'receiveResponseCounts', 'syncBoardFavorites', 'syncOwnMarks'):
             value = previous_config.get(key)
             if isinstance(value, bool):
                 config[key] = value
@@ -112,6 +122,9 @@ def install(profile: Path, plugins: Path, exchange: Path, minutes: int, source: 
             config.update(pythonExecutable=sys.executable, pythonArgs=['-I'])
         (staged / 'sync-config.json').write_text(json.dumps(config, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 
+        staged_site = Path(temp) / RECEIVED_SITE
+        (staged / RECEIVED_SITE).rename(staged_site)
+        site_backup = Path(temp) / 'previous-received-site'
         backup = None
         state_to_move = []
         if target.exists():
@@ -131,8 +144,15 @@ def install(profile: Path, plugins: Path, exchange: Path, minutes: int, source: 
                 for name in state_to_move:
                     (backup / name).rename(staged / name)
                     moved.append(name)
+            if site.exists():
+                site.rename(site_backup)
+            staged_site.rename(site)
             staged.rename(target)
         except OSError:
+            if not staged_site.exists() and site.exists():
+                site.rename(staged_site)
+            if site_backup.exists():
+                site_backup.rename(site)
             if backup is not None:
                 for name in moved:
                     (staged / name).rename(backup / name)

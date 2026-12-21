@@ -9,5 +9,14 @@
   "intervalMinutes": 10,
   "autoSync": true,
   "syncOnStartup": true,
+  "importNativeHistory": true,
+  "showReceivedTab": true,
+  "syncReadingHistory": true,
+  "syncReadPosition": true,
+  "syncThreadFavorites": true,
+  "syncBoardFavorites": true,
+  "syncPostHistory": true,
+  "syncOwnMarks": true,
+  "syncResponseCounts": true,
   "megaDirect": true
 }

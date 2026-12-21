@@ -1,0 +1,6 @@
+{
+  "name": "gpbc-plugin-haiagaru-sync-received",
+  "version": "1.0.0",
+  "main": "index.js",
+  "gpbc": {}
+}

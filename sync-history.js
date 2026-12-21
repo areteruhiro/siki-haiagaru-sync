@@ -7,7 +7,7 @@
   const count = document.getElementById('count')
   const container = document.getElementById('rows')
   const more = document.getElementById('more')
-  let rows = [], pending, limit = 100
+  let rows = [], pending, limit = 100, showPostDate = false
 
   function render() {
     const query = search.value.trim().toLocaleLowerCase()
@@ -34,7 +34,8 @@
       const detail = document.createElement('small')
       detail.textContent = kind.value === 'board' ? row.total + ' スレ'
         : row.url + (row.star > 0 ? '　' + '★'.repeat(Math.min(5, row.star)) : '') +
-          (row.read >= 0 ? '　既読 ' + row.read : '')
+          (row.read >= 0 ? '　既読 ' + row.read : '') +
+          (showPostDate ? '　最終書き込み ' + new Date(row.updatedAt).toLocaleString('ja-JP') : '')
       text.append(name, detail)
       line.append(text)
       const open = document.createElement('button')
@@ -52,11 +53,17 @@
   more.addEventListener('click', () => { limit += 100; render() })
   window.loadSyncHistory = data => {
     rows = data.rows
+    showPostDate = data.kind === 'posts'
     title.textContent = data.title
     const state = data.syncStatus
     status.textContent = (data.updatedAt ? '記録更新 ' + new Date(data.updatedAt).toLocaleString('ja-JP')
       : '更新後の同期記録はまだありません。') +
       (state ? '　最終同期結果 ' + state.result + '（' + new Date(state.at).toLocaleString('ja-JP') + '）' : '')
+    if (!rows.length && data.kind === 'sent') {
+      status.textContent += '　出所の記録開始後にSikiで閲覧・既読位置・お気に入りを更新し、同期が完了するとここに表示されます。'
+    } else if (!rows.length && data.kind === 'received') {
+      status.textContent += '　スマホ由来の記録をまだ受信していません。従来の統合データは同期済み全体で確認できます。'
+    }
     render()
   }
   window.takeHistoryTarget = () => { const target = pending; pending = null; return target }

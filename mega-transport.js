@@ -15,6 +15,13 @@ const CHMATE_NAME = /^chmate-reading-history(?:-([0-9]{13}))?[.]v1[.]json$/
 const SYNC_NAME = /^haiagaru-siki-sync-([0-9]{13})(?:-[a-f0-9]{4})?[.]v2[.]json$/
 const SYNC_LOCAL_NAME = 'siki-sync-data.v2.json'
 const ORIGIN_NAME = /^haiagaru-siki-origin-(pc|phone)-([a-f0-9]{32})-([0-9]{13})-[a-f0-9]{4}[.]v1[.]json$/
+const DETAILS_NAME = /^haiagaru-siki-details-pc-([a-f0-9]{32})-([0-9]{13})-[a-f0-9]{4}[.]v1[.]json$/
+const DETAILS_LOCAL = 'siki-thread-details.v1.json'
+const PHONE_DETAILS_NAME = /^haiagaru-siki-details-phone-([a-f0-9]{32})-([0-9]{13})-[a-f0-9]{4}[.]v1[.]json$/
+const PHONE_POSTS = 'siki-phone-posts.v1.json'
+const PHONE_COUNTS = 'siki-phone-counts.v1.json'
+const PHONE_BOARDS = 'siki-phone-boards.v1.json'
+const PHONE_MARKS = 'siki-phone-marks.v1.json'
 const ORIGIN_LOCAL = 'siki-origin-local.v1.json'
 const ORIGIN_SENT = 'siki-origin-sent.v1.json'
 const ORIGIN_RECEIVED = 'siki-origin-received.v1.json'
@@ -27,7 +34,7 @@ function validateDocument(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 1 || buffer.length > MAX_EXCHANGE_BYTES) {
     throw new Error('History exchange file size is outside the allowed range')
   }
-  const document = JSON.parse(buffer.toString('utf8'))
+  const document = JSON.parse(buffer.toString('utf8').replace(/^\uFEFF/, ''))
   if (!document || document.format !== FORMAT || document.version !== VERSION ||
       !Array.isArray(document.entries) || document.entries.length > MAX_ROWS) {
     throw new Error('History exchange file format is not supported')
@@ -39,7 +46,7 @@ function validateSyncDocument(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 1 || buffer.length > MAX_EXCHANGE_BYTES) {
     throw new Error('Sync exchange file size is outside the allowed range')
   }
-  const doc = JSON.parse(buffer.toString('utf8'))
+  const doc = JSON.parse(buffer.toString('utf8').replace(/^\uFEFF/, ''))
   if (!doc || doc.format !== SYNC_FORMAT || doc.version !== SYNC_VERSION ||
       !Array.isArray(doc.threads) || doc.threads.length > MAX_ROWS) {
     throw new Error('Sync exchange file format is not supported')
@@ -124,17 +131,136 @@ async function readRemoteSync(file) {
   if (!Buffer.isBuffer(contents) || contents.length !== file.size || contents.length > MAX_EXCHANGE_BYTES) {
     throw new Error('MEGA sync download size did not match')
   }
-  validateSyncDocument(contents)
+  try { validateSyncDocument(contents) }
+  catch (cause) {
+    const error = new Error('Invalid MEGA sync snapshot', { cause })
+    error.code = 'INVALID_SYNC_SNAPSHOT'
+    throw error
+  }
   return contents
 }
 
 function safeLocalFile(directory, name) {
-  if (!/^(?:siki-reading-history[.]v1[.]json|chmate-reading-history(?:-[0-9]{13})?[.]v1[.]json|siki-sync-data[.]v2[.]json|siki-sync-input(?:-[0-9]+)?[.]v2[.]json|siki-origin-(?:local|sent|received)[.]v1[.]json)$/.test(name)) {
+  if (![PHONE_POSTS, PHONE_COUNTS, PHONE_BOARDS, PHONE_MARKS].includes(name) && !/^(?:siki-reading-history[.]v1[.]json|chmate-reading-history(?:-[0-9]{13})?[.]v1[.]json|siki-sync-data[.]v2[.]json|siki-sync-input(?:-[0-9]+)?[.]v2[.]json|siki-origin-(?:local|sent|received)[.]v1[.]json|siki-thread-details[.]v1[.]json)$/.test(name)) {
     throw new Error('Unexpected local history filename')
   }
   const destination = path.join(directory, name)
   if (path.dirname(destination) !== path.resolve(directory)) throw new Error('Unsafe local history path')
   return destination
+}
+
+function parsePhonePosts(contents) {
+  const doc = JSON.parse(contents.toString('utf8'))
+  if (doc?.format !== 'siki-haiagaru-thread-details' || doc.version !== 1 ||
+      !Array.isArray(doc.threads) || doc.threads.length > MAX_ROWS) throw Error('Invalid phone post history')
+  const snapshot = { format: SYNC_FORMAT, version: SYNC_VERSION, threads: doc.threads.map(row => {
+    if (!row || !Number.isSafeInteger(row.postedAtMs) || row.postedAtMs < 0 || row.postedAtMs > 253402300799999)
+      throw Error('Invalid phone post date')
+    return { url: row.url, title: row.title, lastOpenedAtMs: row.postedAtMs,
+      bookmarkStar: 0, readCount: -1, positionUpdatedAtMs: 0 }
+  }) }
+  const validated = validateSyncDocument(Buffer.from(JSON.stringify(snapshot), 'utf8'))
+  return { ...validated, threads: validated.threads.filter(row => row.lastOpenedAtMs > 0) }
+}
+
+async function receivePhonePosts(folder, directory, receivePosts, receiveCounts, receiveBoards, receiveMarks) {
+  const selected = new Map()
+  for (const file of folder.children || []) {
+    const device = PHONE_DETAILS_NAME.exec(file.name)?.[1]
+    if (!device || file.directory) continue
+    if (!selected.has(device) || file.name > selected.get(device).name) selected.set(device, file)
+  }
+  if (!selected.size) return false
+  if (selected.size > 32) throw Error('Too many phone post history files')
+  const documents = []
+  const counts = new Map()
+  const boards = new Map()
+  const marks = new Map()
+  for (const file of selected.values()) {
+    if (!Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_EXCHANGE_BYTES)
+      throw Error('Invalid phone post history size')
+    const data = await file.downloadBuffer({ forceHttps: true, maxConnections: 1 })
+    if (data.length !== file.size) throw Error('Incomplete phone post history')
+    documents.push(parsePhonePosts(data))
+    if (receiveMarks) {
+      for (const row of JSON.parse(data.toString('utf8')).threads) {
+        const numbers = row.ownResponses ?? []
+        if (!Array.isArray(numbers) || numbers.length > MAX_ROWS ||
+            numbers.some(number => !Number.isInteger(number) || number < 1 || number > 1000000))
+          throw Error('Invalid own-response marks')
+        if (!numbers.length) continue
+        const stored = marks.get(row.url) || { url: row.url, title: row.title, ownResponses: new Set() }
+        for (const number of numbers) stored.ownResponses.add(number)
+        if (stored.ownResponses.size > MAX_ROWS) throw Error('Too many own-response marks')
+        marks.set(row.url, stored)
+      }
+      if (marks.size > MAX_ROWS) throw Error('Too many threads with own-response marks')
+    }
+    if (receiveBoards) {
+      const rows = JSON.parse(data.toString('utf8')).boardFavorites ?? []
+      if (!Array.isArray(rows) || rows.length > MAX_ROWS) throw Error('Invalid board favorites')
+      for (const row of rows) {
+        if (!row || typeof row.url !== 'string' || row.url.length > 2048 ||
+            !Number.isInteger(row.bookmarkStar) || row.bookmarkStar < 1 || row.bookmarkStar > 5)
+          throw Error('Invalid board favorite')
+        const url = new URL(row.url)
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port ||
+            url.search || url.hash || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(url.hostname) ||
+            !/^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?\/?$/.test(url.pathname)) continue
+        if (row.bookmarkStar > (boards.get(url.href)?.bookmarkStar || 0))
+          boards.set(url.href, { url: url.href, bookmarkStar: row.bookmarkStar })
+      }
+      if (boards.size > MAX_ROWS) throw Error('Too many board favorites')
+    }
+    if (receiveCounts) {
+      for (const row of JSON.parse(data.toString('utf8')).threads) {
+        if (!Number.isInteger(row.responseCount) || row.responseCount < 0 || row.responseCount > 2147483647)
+          throw Error('Invalid phone response count')
+        if (row.responseCount > (counts.get(row.url) || 0)) counts.set(row.url, row.responseCount)
+      }
+      if (counts.size > MAX_ROWS) throw Error('Too many phone response counts')
+    }
+  }
+  let countsChanged = false
+  if (receiveMarks) {
+    const data = Buffer.from(JSON.stringify([...marks.values()].sort((a,b) => a.url.localeCompare(b.url))
+      .map(row => ({ ...row, ownResponses: [...row.ownResponses].sort((a,b) => a-b) }))))
+    if (data.length > MAX_EXCHANGE_BYTES) throw Error('Own-response marks exceed maximum size')
+    const target = safeLocalFile(directory, PHONE_MARKS)
+    const prior = fs.lstatSync(target, { throwIfNoEntry: false })
+    if (!prior?.isFile() || prior.isSymbolicLink() || prior.size !== data.length || !fs.readFileSync(target).equals(data)) {
+      replaceLocalFile(directory, PHONE_MARKS, data)
+      countsChanged = true
+    }
+  }
+  if (receiveBoards) {
+    const data = Buffer.from(JSON.stringify([...boards.values()].sort((a,b) => a.url.localeCompare(b.url))))
+    const target = safeLocalFile(directory, PHONE_BOARDS)
+    const prior = fs.lstatSync(target, { throwIfNoEntry: false })
+    if (!prior?.isFile() || prior.isSymbolicLink() || prior.size !== data.length || !fs.readFileSync(target).equals(data)) {
+      replaceLocalFile(directory, PHONE_BOARDS, data)
+      countsChanged = true
+    }
+  }
+  if (receiveCounts) {
+    const data = Buffer.from(JSON.stringify([...counts].sort(([a], [b]) => a.localeCompare(b))))
+    const target = safeLocalFile(directory, PHONE_COUNTS)
+    const prior = fs.lstatSync(target, { throwIfNoEntry: false })
+    if (!prior?.isFile() || prior.isSymbolicLink() || prior.size !== data.length || !fs.readFileSync(target).equals(data)) {
+      replaceLocalFile(directory, PHONE_COUNTS, data)
+      countsChanged = true
+    }
+  }
+  if (!receivePosts) return countsChanged
+  const merged = mergeOriginDocuments(documents)
+  const target = safeLocalFile(directory, PHONE_POSTS)
+  const prior = fs.lstatSync(target, { throwIfNoEntry: false })
+  if (prior?.isFile() && !prior.isSymbolicLink() && prior.size <= MAX_EXCHANGE_BYTES) {
+    try { if (syncDigest(fs.readFileSync(target)) === syncDigest(merged)) return countsChanged }
+    catch (_error) { /* Replace a malformed cache with the verified download. */ }
+  }
+  replaceLocalFile(directory, PHONE_POSTS, merged)
+  return true
 }
 
 function replaceLocalFile(directory, name, contents) {
@@ -220,10 +346,67 @@ async function uploadOrigin(folder, localPath, contents, device) {
   }
 }
 
-async function downloadLegacySnapshots(folder) {
-  const files = [newest(folder.children || [], SIKI_NAME), newest(folder.children || [], CHMATE_NAME)].filter(Boolean)
-  if (files.length) return Promise.all(files.map(readRemote))
-  return [Buffer.from(JSON.stringify({ format: SYNC_FORMAT, version: SYNC_VERSION, threads: [] }), 'utf8')]
+async function syncThreadDetails(folder, directory, device) {
+  const filePath = safeLocalFile(directory, DETAILS_LOCAL)
+  try {
+    const stat = fs.lstatSync(filePath)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_EXCHANGE_BYTES) throw Error('Invalid thread details file')
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+  const contents = fs.readFileSync(filePath)
+  const doc = JSON.parse(contents.toString('utf8'))
+  if (doc.format !== 'siki-haiagaru-thread-details' || doc.version !== 1 ||
+      !Array.isArray(doc.threads) || doc.threads.length > MAX_ROWS) throw Error('Invalid thread details file')
+  if (!doc.threads.length && !doc.boardFavorites?.length) return false
+  const old = (folder.children || []).filter(node => !node.directory && DETAILS_NAME.exec(node.name)?.[1] === device)
+    .sort((a, b) => b.name.localeCompare(a.name))
+  if (old[0]?.size === contents.length && digest(await old[0].downloadBuffer({forceHttps: true, maxConnections: 1})) === digest(contents)) return false
+  const stamp = Math.max(Date.now(), Number(old[0] && DETAILS_NAME.exec(old[0].name)[2]) + 1 || 0)
+  const name = `haiagaru-siki-details-pc-${device}-${stamp}-${crypto.randomBytes(2).toString('hex')}.v1.json`
+  const upload = folder.upload({ name, size: contents.length, forceHttps: true })
+  const [, uploaded] = await Promise.all([pipeline(createReadStream(filePath), upload), upload.complete])
+  if (!uploaded || uploaded.size !== contents.length ||
+      digest(await uploaded.downloadBuffer({forceHttps: true, maxConnections: 1})) !== digest(contents)) {
+    throw Error('MEGA thread details upload verification failed')
+  }
+  for (const file of old) {
+    try { await new Promise((resolve, reject) => file.delete(false, error => error ? reject(error) : resolve())) } catch (_error) {}
+  }
+  return true
+}
+
+function legacyPhoneDocument(buffer) {
+  const entries = validateDocument(buffer).entries
+  const threads = []
+  for (const entry of entries) {
+    if (!entry || typeof entry.url !== 'string') continue
+    const row = { url: entry.url, title: typeof entry.title === 'string' ? entry.title.slice(0, 512) : '',
+      lastOpenedAtMs: Number.isSafeInteger(entry.updatedAtMs) && entry.updatedAtMs > 0 ? entry.updatedAtMs : 0,
+      bookmarkStar: 0, readCount: -1, positionUpdatedAtMs: 0 }
+    try {
+      const url = new URL(row.url)
+      if (url.hostname.endsWith('.5ch.net')) {
+        url.hostname = url.hostname.replace(/\.net$/, '.io')
+        url.protocol = 'https:'
+      }
+      row.url = url.href
+      validateSyncDocument(Buffer.from(JSON.stringify({ format: SYNC_FORMAT, version: SYNC_VERSION, threads: [row] })))
+      threads.push(row)
+    } catch (_error) {}
+  }
+  return { threads }
+}
+
+function buildReceivedPhoneDocument(origins, legacyPhone, previous, invalidPhoneOrigin) {
+  const phoneDocuments = [...origins].filter(([name]) => name.startsWith('haiagaru-siki-origin-phone-'))
+    .map(([, data]) => validateSyncDocument(data))
+  if (legacyPhone) phoneDocuments.push(legacyPhoneDocument(legacyPhone))
+  const previousDocument = previous ? validateSyncDocument(previous) : null
+  const retainedPrevious = Boolean(previousDocument && (invalidPhoneOrigin || !phoneDocuments.length))
+  if (retainedPrevious) phoneDocuments.push(previousDocument)
+  return { document: mergeOriginDocuments(phoneDocuments), retainedPrevious }
 }
 
 async function syncMegaSnapshot(storage, config, runLocalRefresh) {
@@ -239,25 +422,70 @@ async function syncMegaSnapshot(storage, config, runLocalRefresh) {
   const digests = new Set()
   const origins = new Map()
   const downloads = originFiles(folder)
+  const verifiedRemotes = []
+  let skipped = 0
+  let invalidPhoneOrigin = false
+  let receivedChanged = false
   try {
-    const legacy = remotes.length ? [] : await downloadLegacySnapshots(folder)
-    for (const [index, data] of legacy.entries()) {
-      inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${index}.v2.json`, data))
+    const legacyPhone = newest(folder.children || [], CHMATE_NAME)
+    let legacyPhoneData = null
+    if (legacyPhone) {
+      try { legacyPhoneData = await readRemote(legacyPhone) }
+      catch (error) {
+        if (!remotes.length && !downloads.length) throw error
+        skipped++
+        invalidPhoneOrigin = true
+      }
     }
-    for (const [index, remote] of remotes.entries()) {
-      const data = await readRemoteSync(remote)
+    const legacyPc = remotes.length ? null : newest(folder.children || [], SIKI_NAME)
+    for (const data of [legacyPhoneData, legacyPc ? await readRemote(legacyPc) : null].filter(Boolean)) {
+      inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${inputPaths.length}.v2.json`, data))
+    }
+    for (const remote of remotes) {
+      let data
+      try { data = await readRemoteSync(remote) }
+      catch (error) {
+        if (error.code !== 'INVALID_SYNC_SNAPSHOT') throw error
+        skipped++
+        continue
+      }
+      verifiedRemotes.push(remote)
       digests.add(syncDigest(data))
-      inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${index}.v2.json`, data))
+      inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${inputPaths.length}.v2.json`, data))
     }
     for (const file of downloads) {
-      const data = await readRemoteSync(file)
+      let data
+      try { data = await readRemoteSync(file) }
+      catch (error) {
+        if (error.code !== 'INVALID_SYNC_SNAPSHOT') throw error
+        skipped++
+        invalidPhoneOrigin ||= file.name.startsWith('haiagaru-siki-origin-phone-')
+        continue
+      }
       origins.set(file.name, data)
       inputPaths.push(replaceLocalFile(config.exchangeDirectory, `siki-sync-input-${inputPaths.length}.v2.json`, data))
     }
+    const last = safeLocalFile(config.exchangeDirectory, ORIGIN_RECEIVED)
+    let previous
+    try {
+      const stat = fs.lstatSync(last)
+      if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= MAX_EXCHANGE_BYTES) {
+        previous = fs.readFileSync(last)
+        validateSyncDocument(previous)
+      }
+    } catch (_error) { previous = null }
+    const receivedState = buildReceivedPhoneDocument(origins, legacyPhoneData, previous, invalidPhoneOrigin)
+    if (receivedState.retainedPrevious && validateSyncDocument(previous).threads.length) {
+      inputPaths.push(replaceLocalFile(config.exchangeDirectory,
+        `siki-sync-input-${inputPaths.length}.v2.json`, previous))
+    }
+    if (!inputPaths.length && skipped) throw Error('有効な同期ファイルを取得できませんでした。')
+    if (!inputPaths.length) inputPaths.push(replaceLocalFile(config.exchangeDirectory, 'siki-sync-input-0.v2.json',
+      mergeOriginDocuments([])))
     await runLocalRefresh(inputPaths)
-    const received = mergeOriginDocuments([...origins].filter(([name]) => name.startsWith('haiagaru-siki-origin-phone-'))
-      .map(([, data]) => validateSyncDocument(data)))
-    replaceLocalFile(config.exchangeDirectory, ORIGIN_RECEIVED, received)
+    const received = receivedState.document
+    receivedChanged = !previous || syncDigest(received) !== syncDigest(previous)
+    if (receivedChanged) replaceLocalFile(config.exchangeDirectory, ORIGIN_RECEIVED, received)
   } finally {
     for (const file of inputPaths) fs.unlinkSync(file)
   }
@@ -273,7 +501,7 @@ async function syncMegaSnapshot(storage, config, runLocalRefresh) {
     changed = true
     await uploadSikiSnapshot(folder, localPath, localContents)
     // Prune only nodes whose contents contributed to the verified upload.
-    for (const file of remotes.slice(4)) {
+    for (const file of verifiedRemotes.slice(4)) {
       try { await new Promise((resolve, reject) => file.delete(false, error => error ? reject(error) : resolve())) } catch (_error) {}
     }
   }
@@ -296,7 +524,17 @@ async function syncMegaSnapshot(storage, config, runLocalRefresh) {
     changed = true
   }
   replaceLocalFile(config.exchangeDirectory, ORIGIN_SENT, origin)
-  return { changed }
+  if (config.sendThreadDetails !== false || config.syncBoardFavorites === true || config.syncOwnMarks === true) {
+    changed = await syncThreadDetails(folder, config.exchangeDirectory, state.device) || changed
+  }
+  try {
+    if (config.receivePostHistory !== false || config.receiveResponseCounts !== false ||
+        config.syncBoardFavorites === true || config.syncOwnMarks === true)
+      changed = await receivePhonePosts(folder, config.exchangeDirectory, config.receivePostHistory !== false,
+        config.receiveResponseCounts !== false, config.syncBoardFavorites === true, config.syncOwnMarks === true) || changed
+  }
+  catch (_error) { skipped++ }
+  return { changed: changed || receivedChanged, receivedChanged, skipped }
 }
 
 async function deleteMergedSnapshots(storage, config) {
@@ -320,4 +558,4 @@ async function deleteMergedSnapshots(storage, config) {
   return deleted
 }
 
-module.exports = { syncMegaSnapshot, mergeOriginDocuments, deleteMergedSnapshots }
+module.exports = { syncMegaSnapshot, mergeOriginDocuments, buildReceivedPhoneDocument, deleteMergedSnapshots, parsePhonePosts }

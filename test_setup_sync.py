@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from setup_sync import PLUGIN, PLUGIN_FILES, SAVED_STATE, WORKER, install
+from setup_sync import PLUGIN, PLUGIN_FILES, RECEIVED_SITE, SAVED_STATE, WORKER, install
 
 
 class SetupTest(unittest.TestCase):
@@ -20,7 +20,12 @@ class SetupTest(unittest.TestCase):
         self.payload = folder / 'payload'
         self.payload.mkdir()
         for name in PLUGIN_FILES:
-            (self.payload / name).write_text('', encoding='utf-8')
+            payload = self.payload / name
+            if name == RECEIVED_SITE:
+                payload.mkdir()
+                (payload / 'package.json').write_text(json.dumps({'name': RECEIVED_SITE}), encoding='utf-8')
+            else:
+                payload.write_text('', encoding='utf-8')
         (self.payload / 'package.json').write_text(json.dumps({'name': PLUGIN}), encoding='utf-8')
         (self.payload / WORKER).touch()
         (self.payload / 'node_modules').mkdir()
@@ -31,6 +36,7 @@ class SetupTest(unittest.TestCase):
     def test_fresh_install_and_update(self):
         target, backup = self.install(10)
         self.assertIsNone(backup)
+        self.assertTrue((self.plugins / RECEIVED_SITE / 'package.json').is_file())
         config = target / 'sync-config.json'
         self.assertEqual(json.loads(config.read_text(encoding='utf-8')), {
             'profileDirectory': str(self.profile.resolve()), 'exchangeDirectory': str(self.exchange.resolve()),
