@@ -31,7 +31,14 @@
       <label class="save-option"><input id="received-tab" type="checkbox"> 同期受信スレ一覧タブを使う</label>
       <label class="save-option"><input id="native-history" type="checkbox"> Sikiの標準履歴・既読位置にも反映する</label>
       <p id="history-destination" hidden>タブを使わない間は、Sikiの標準履歴・既読位置に反映します。</p>
-      <label class="save-option"><input id="thread-details" type="checkbox"> ChMateに書き込んだスレとレス総数を送る</label>
+      <p>各項目はSikiとChMateの送受信に共通で適用します。</p>
+      <label class="save-option"><input id="sync-reading-history" type="checkbox"> 閲覧履歴を同期する</label>
+      <label class="save-option"><input id="sync-read-position" type="checkbox"> 既読位置を同期する</label>
+      <label class="save-option"><input id="sync-thread-favorites" type="checkbox"> スレのお気に入りを同期する</label>
+      <label class="save-option"><input id="sync-board-favorites" type="checkbox"> 板のお気に入りを同期する</label>
+      <label class="save-option"><input id="sync-post-history" type="checkbox"> 書き込み履歴を同期する</label>
+      <label class="save-option"><input id="sync-own-marks" type="checkbox"> 自分の書き込みレスのマークを同期する</label>
+      <label class="save-option"><input id="sync-response-counts" type="checkbox"> レス総数を同期する</label>
       <button id="save-settings" type="submit" disabled>設定を保存</button>
     </form>
     <button type="button" data-action="delete" hidden>従来の統合ファイルを削除</button>

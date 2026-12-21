@@ -7,7 +7,8 @@ import unittest
 
 from siki_profile_sync import (
     FORMAT, ORIGIN_LOCAL, ORIGIN_STATE, PHONE_POST_MARKER, apply_history_and_positions, apply_phone_post_history,
-    normalize_document, read_profile, update_origin_state, write_thread_details,
+    normalize_document, read_profile, update_origin_state, write_thread_details, apply_phone_response_counts,
+    apply_phone_own_marks,
 )
 
 
@@ -22,6 +23,28 @@ def entry(n, opened=0, star=0, read=-1, position=0):
 
 
 class OriginTest(unittest.TestCase):
+    def test_chmate_history_export_imports_to_siki_native_recent_list(self):
+        legacy = {"format": "siki-haiagaru-reading-history", "version": 1,
+                  "entries": [{"url": "https://egg.5ch.io/test/read.cgi/software/123/",
+                               "title": "Phone thread", "updatedAtMs": 1730000000000}]}
+        incoming = normalize_document(json.dumps(legacy).encode("utf-8"))
+        self.assertEqual(len(incoming["threads"]), 1)
+        with tempfile.TemporaryDirectory() as temp:
+            profile = Path(temp)
+            with closing(sqlite3.connect(profile / "pastlog.sqlite")) as db, db:
+                db.execute("CREATE TABLE past_entries(site,board,threadkey,title,location,readpos,updatedAt,"
+                           "PRIMARY KEY(site,board,threadkey))")
+            with closing(sqlite3.connect(profile / "threadread.sqlite")) as db, db:
+                db.execute("CREATE TABLE thread_reads(site,board,threadkey,cr,createdAt,updatedAt,"
+                           "PRIMARY KEY(site,board,threadkey))")
+                db.execute("CREATE TABLE recently_reads(site,board,threadkey,url,title,cr,createdAt,updatedAt,"
+                           "PRIMARY KEY(site,board,threadkey))")
+            self.assertEqual(apply_history_and_positions(profile, incoming), 1)
+            with closing(sqlite3.connect(profile / "threadread.sqlite")) as db:
+                row = db.execute("SELECT url,title,createdAt FROM recently_reads").fetchone()
+            self.assertEqual(row, ("https://egg.5ch.io/test/read.cgi/software/123/",
+                                   "Phone thread", 1730000000000))
+
     def test_phone_posts_appear_in_siki_native_list_without_echo_or_duplicate(self):
         with tempfile.TemporaryDirectory() as temp:
             profile = Path(temp)
@@ -32,11 +55,12 @@ class OriginTest(unittest.TestCase):
                         title TEXT, location TEXT, workspaceid INTEGER, createdAt INTEGER, updatedAt INTEGER);
                     CREATE UNIQUE INDEX thread_key ON post_thread(site,board,thread,ifnull(workspaceid,-1));
                     CREATE TABLE post_history(pk INTEGER PRIMARY KEY, thread_id INTEGER REFERENCES post_thread(thread_id),
-                        type TEXT, an INTEGER, seq TEXT, timestamp INTEGER, body TEXT, createdAt INTEGER, updatedAt INTEGER);
+                        type TEXT, an INTEGER, seq TEXT, timestamp INTEGER, body TEXT, createdAt INTEGER, updatedAt INTEGER,
+                        num INTEGER);
                     CREATE UNIQUE INDEX reply_key ON post_history(thread_id,type,ifnull(an,-1));
                     INSERT INTO post_thread VALUES (1,'5ch.net','software','7','Siki title',
                         'https://egg.5ch.io/test/read.cgi/software/7/',NULL,100,100);
-                    INSERT INTO post_history VALUES (1,1,'myself',5,NULL,100,'local body',100,100);
+                    INSERT INTO post_history VALUES (1,1,'myself',5,NULL,100,'local body',100,100,6);
                 """)
             self.assertEqual(apply_phone_post_history(profile, state(phone)), 1)
             self.assertEqual(apply_phone_post_history(profile, state(phone)), 0)
@@ -50,6 +74,16 @@ class OriginTest(unittest.TestCase):
             write_thread_details(profile, profile)
             native = json.loads((profile / "siki-thread-details.v1.json").read_text(encoding="utf-8"))
             self.assertEqual(native["threads"][0]["postedAtMs"], 100)
+            source = profile / "siki-phone-marks.v1.json"
+            source.write_text(json.dumps([{"url":phone["url"],"title":"Phone title","ownResponses":[6,8]}]), encoding="utf-8")
+            self.assertEqual(apply_phone_own_marks(profile, source), 1)
+            self.assertEqual(apply_phone_own_marks(profile, source), 0)
+            with closing(sqlite3.connect(profile / "post_history.sqlite")) as db:
+                self.assertEqual(db.execute("SELECT an,num,body FROM post_history WHERE an IS NOT NULL ORDER BY an").fetchall(),
+                                 [(5,6,"local body"),(7,8,None)])
+            write_thread_details(profile, profile, include_posts=False, include_counts=False, include_marks=True)
+            native = json.loads((profile / "siki-thread-details.v1.json").read_text(encoding="utf-8"))
+            self.assertEqual(native["threads"][0]["ownResponses"], [6])
 
     def test_legacy_baseline_and_remote_echo(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -130,3 +164,20 @@ class OriginTest(unittest.TestCase):
             write_thread_details(profile, profile)
             data = json.loads((profile / "siki-thread-details.v1.json").read_text(encoding="utf-8"))
             self.assertEqual(data['threads'], [dict(url=url, title='Topic', responseCount=16, postedAtMs=110)])
+            write_thread_details(profile, profile, include_posts=False, include_counts=True)
+            data = json.loads((profile / "siki-thread-details.v1.json").read_text(encoding="utf-8"))
+            self.assertEqual(data['threads'][0]['postedAtMs'], 0)
+
+    def test_phone_response_counts_update_native_list_without_lowering_local_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            profile = Path(temp)
+            source = profile / "siki-phone-counts.v1.json"
+            url = "https://egg.5ch.io/test/read.cgi/software/123/"
+            with closing(sqlite3.connect(profile / "pastlog.sqlite")) as db, db:
+                db.execute("CREATE TABLE past_entries(site, board, threadkey, resnum)")
+                db.execute("INSERT INTO past_entries VALUES ('5ch.net','software','123',10)")
+            source.write_text(json.dumps([[url, 25], [url, 5]]), encoding="utf-8")
+            self.assertEqual(apply_phone_response_counts(profile, source), 1)
+            self.assertEqual(apply_phone_response_counts(profile, source), 0)
+            with closing(sqlite3.connect(profile / "pastlog.sqlite")) as db:
+                self.assertEqual(db.execute("SELECT resnum FROM past_entries").fetchone()[0], 25)

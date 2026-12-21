@@ -32,7 +32,8 @@ test('phone posting history displays the post time and excludes private post fie
   assert.equal(row.lastOpenedAtMs, 1797770000000)
   assert.equal(row.readCount, -1)
   assert.equal(Object.hasOwn(row, 'body'), false)
-  assert.throws(() => parsePhonePosts(Buffer.from(source.toString().replace('1797770000000', '0'))))
+  assert.equal(parsePhonePosts(Buffer.from(source.toString().replace('1797770000000', '0'))).threads.length, 0)
+  assert.throws(() => parsePhonePosts(Buffer.from(source.toString().replace('1797770000000', '-1'))))
 })
 
 test('merged snapshots stay out of the phone-only view; explicit phone origins are shown', () => {

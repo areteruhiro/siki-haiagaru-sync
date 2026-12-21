@@ -1,7 +1,7 @@
 module.exports.type = 'startup'
 module.exports.meta = {
   name: 'siki-haiagaru-sync',
-  description: 'SikiとChMateの閲覧履歴・お気に入り・既読位置をMEGAで同期します',
+  description: 'SikiとChMateの閲覧履歴・既読位置・お気に入り・書き込み履歴・レス数をMEGAで同期します',
   version: require('./package.json').version,
   needVersion: '0.43.14'
 }
@@ -28,6 +28,10 @@ let loginPromptOpened = false
 let syncAfterLogin = false
 let settingsWindow
 const historyWindows = new Map()
+const SYNC_ITEM_DEFAULTS = {
+  syncReadingHistory: true, syncReadPosition: true, syncThreadFavorites: true, syncBoardFavorites: true,
+  syncPostHistory: true, syncOwnMarks: true, syncResponseCounts: true
+}
 let pluginConfig
 let megaRuntime
 let removeSyncMenu
@@ -61,6 +65,17 @@ function readConfig(directory) {
   if (config.megaDirect === true && !fs.existsSync(path.join(profileDirectory, 'pastlog.sqlite'))) {
     throw new Error('profileDirectory must contain the active Siki pastlog.sqlite')
   }
+  const syncItems = {
+    syncReadingHistory: typeof config.syncReadingHistory === 'boolean' ? config.syncReadingHistory : true,
+    syncReadPosition: typeof config.syncReadPosition === 'boolean' ? config.syncReadPosition : true,
+    syncThreadFavorites: typeof config.syncThreadFavorites === 'boolean' ? config.syncThreadFavorites : true,
+    syncBoardFavorites: typeof config.syncBoardFavorites === 'boolean' ? config.syncBoardFavorites : true,
+    syncPostHistory: typeof config.syncPostHistory === 'boolean' ? config.syncPostHistory :
+      config.sendThreadDetails !== false && config.sendPostDetails !== false && config.receivePostHistory !== false,
+    syncOwnMarks: typeof config.syncOwnMarks === 'boolean' ? config.syncOwnMarks : true,
+    syncResponseCounts: typeof config.syncResponseCounts === 'boolean' ? config.syncResponseCounts :
+      config.sendThreadDetails !== false && config.sendResponseCounts !== false && config.receiveResponseCounts !== false
+  }
   const helperName = process.platform === 'win32' ? 'siki-sync-worker.exe' : 'siki-sync-worker'
   const helperPath = path.join(directory, helperName)
   const helper = fs.existsSync(helperPath) && fs.lstatSync(helperPath).isFile() ? helperPath : null
@@ -93,7 +108,12 @@ function readConfig(directory) {
     syncOnStartup: config.syncOnStartup !== false,
     importNativeHistory: config.importNativeHistory !== false,
     showReceivedTab: config.showReceivedTab !== false,
-    sendThreadDetails: config.sendThreadDetails !== false,
+    sendThreadDetails: syncItems.syncPostHistory || syncItems.syncResponseCounts,
+    sendPostDetails: syncItems.syncPostHistory,
+    receivePostHistory: syncItems.syncPostHistory,
+    sendResponseCounts: syncItems.syncResponseCounts,
+    receiveResponseCounts: syncItems.syncResponseCounts,
+    ...syncItems,
     helper,
     pythonExecutable: config.pythonExecutable,
     pythonArgs: args,
@@ -139,6 +159,13 @@ function runProfileSync(directory, config, incomingFile) {
     config.exchangeDirectory, ...incomingFile])
   if (config.showReceivedTab && !config.importNativeHistory) args.push('--skip-history')
   if (!config.sendThreadDetails) args.push('--skip-thread-details')
+  if (!config.syncReadingHistory) args.push('--skip-reading-history')
+  if (!config.syncThreadFavorites) args.push('--skip-favorites')
+  if (!config.syncReadPosition) args.push('--skip-read-position')
+  if (!config.syncPostHistory) args.push('--skip-post-details')
+  if (!config.syncResponseCounts) args.push('--skip-response-counts')
+  if (config.syncBoardFavorites) args.push('--sync-board-favorites')
+  if (config.syncOwnMarks) args.push('--sync-own-marks')
   return new Promise((resolve, reject) => {
     execFile(config.helper || config.pythonExecutable, args, {
       cwd: directory,
@@ -156,6 +183,10 @@ function runNativePostImport(directory, config) {
     directory
   ])
   args.push(config.profileDirectory, config.exchangeDirectory)
+  if (!config.syncPostHistory) args.push('--skip-posts')
+  if (!config.syncResponseCounts) args.push('--skip-counts')
+  if (config.syncBoardFavorites) args.push('--sync-board-favorites')
+  if (config.syncOwnMarks) args.push('--sync-own-marks')
   return new Promise((resolve, reject) => {
     execFile(config.helper || config.pythonExecutable, args, {
       cwd: directory, shell: false, windowsHide: true, timeout: 120000, maxBuffer: 256 * 1024
@@ -181,9 +212,9 @@ function openSikiRecent(electron, owner) {
   host.focus()
 }
 
-async function importPendingFavorites(electron) {
+async function importPendingFavorites(electron, filename = 'siki-pending-bookmarks.v2.json') {
   if (!electron || !electron.BrowserWindow) return
-  const file = path.join(pluginConfig.exchangeDirectory, 'siki-pending-bookmarks.v2.json')
+  const file = path.join(pluginConfig.exchangeDirectory, filename)
   let rows
   try {
     const stat = fs.lstatSync(file)
@@ -239,11 +270,16 @@ async function runSync(directory, config) {
         if (host && (config.importNativeHistory || !config.showReceivedTab))
           host.webContents.send('renderExecCommand', 'tab:reload.url', null, 'siki://recently/')
         let nativePostFailed = false
-        if (fs.existsSync(path.join(config.exchangeDirectory, 'siki-phone-posts.v1.json'))) {
+        if (config.syncPostHistory || config.syncResponseCounts || config.syncBoardFavorites || config.syncOwnMarks) {
           try {
             await runNativePostImport(directory, config)
-            if (host && !host.isDestroyed())
+            if (config.syncBoardFavorites)
+              await importPendingFavorites(megaRuntime.electron, 'siki-pending-boards.v1.json')
+            if (host && !host.isDestroyed()) {
               host.webContents.send('renderExecCommand', 'tab:reload.url', null, 'siki://posted/')
+              if (config.receiveResponseCounts)
+                host.webContents.send('renderExecCommand', 'tab:reload.url', null, 'siki://recently/')
+            }
           } catch (_error) { nativePostFailed = true }
         }
         const issues = []
@@ -506,13 +542,18 @@ function scheduleSync(directory, config) {
 }
 
 function saveSyncSettings(directory, config, values) {
-  const { intervalMinutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails } = values
+  const { intervalMinutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab } = values
   if (!Number.isInteger(intervalMinutes) || intervalMinutes < 5 || intervalMinutes > 1440 ||
-      [autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails].some(value => typeof value !== 'boolean')) {
+      [autoSync, syncOnStartup, importNativeHistory, showReceivedTab,
+        ...Object.keys(SYNC_ITEM_DEFAULTS).map(key => values[key])].some(value => typeof value !== 'boolean')) {
     throw new RangeError('Invalid sync schedule')
   }
   const saved = readConfigFile(directory)
-  const text = JSON.stringify({ ...saved, intervalMinutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails }, null, 2) + '\n'
+  const items = Object.fromEntries(Object.keys(SYNC_ITEM_DEFAULTS).map(key => [key, values[key]]))
+  const text = JSON.stringify({ ...saved, intervalMinutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab,
+    sendThreadDetails: values.syncPostHistory || values.syncResponseCounts,
+    sendPostDetails: values.syncPostHistory, receivePostHistory: values.syncPostHistory,
+    sendResponseCounts: values.syncResponseCounts, receiveResponseCounts: values.syncResponseCounts, ...items }, null, 2) + '\n'
   if (Buffer.byteLength(text) > 16 * 1024) throw new Error('Sync config is too large')
   const file = path.join(directory, 'sync-config.json')
   const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
@@ -524,7 +565,10 @@ function saveSyncSettings(directory, config, values) {
   }
   const timerChanged = intervalMinutes !== config.minutes || autoSync !== config.autoSync
   const sendToNativeHistory = (!showReceivedTab || importNativeHistory) && config.showReceivedTab && !config.importNativeHistory
-  Object.assign(config, { minutes: intervalMinutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails })
+  Object.assign(config, { minutes: intervalMinutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab,
+    sendThreadDetails: items.syncPostHistory || items.syncResponseCounts,
+    sendPostDetails: items.syncPostHistory, receivePostHistory: items.syncPostHistory,
+    sendResponseCounts: items.syncResponseCounts, receiveResponseCounts: items.syncResponseCounts, ...items })
   if (timerChanged) scheduleSync(directory, config)
   if (sendToNativeHistory) void runSync(directory, config)
 }
@@ -560,6 +604,7 @@ async function openSyncSettings(electron, directory, config, owner) {
     const { minutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails } = config
     await win.webContents.executeJavaScript(`window.loadSyncSettings(${JSON.stringify({
       intervalMinutes: minutes, autoSync, syncOnStartup, importNativeHistory, showReceivedTab, sendThreadDetails,
+      ...Object.fromEntries(Object.keys(SYNC_ITEM_DEFAULTS).map(key => [key, config[key]])),
       megaDirect: config.megaDirect,
       loggedIn: Boolean(megaStorage), syncStatus
     })})`)

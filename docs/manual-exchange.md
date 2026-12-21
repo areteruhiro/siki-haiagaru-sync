@@ -7,7 +7,7 @@
 - Windows、macOS、LinuxのいずれかのPC
 - Python 3.10以降
 - Siki 0.43.14で作成した標準バックアップZIP
-- 「Siki PC版の閲覧履歴を開く（試験中）」を含むHaiagaru開発版
+- Haiagaruで「Siki PC版の閲覧履歴をChMate標準履歴に追加」を使える版
 - このリポジトリのファイル
 
 閲覧履歴ファイルには公開スレURL、タイトル、最後に開いた時刻が入ります。自分だけがアクセスできる場所で扱ってください。レス本文、既読位置、Cookie、ログイン情報は含みません。
@@ -52,22 +52,25 @@ python3 siki_export.py "Siki-backup.zip" "exchange"
 ### 3. Androidへ渡してChMateで開く
 
 1. USBを使う場合はスマホをPCにつないで「ファイル転送」を選び、JSONをスマホの「ダウンロード」にコピーします。MEGAを使う場合は、JSONを自分のMEGA同期フォルダへコピーし、スマホへダウンロードします。
-2. ChMateの **Haiagaru設定 → バックアップ・機種変更 → Siki PC版の閲覧履歴を開く（試験中）** をタップします。
+2. ChMateの **Haiagaru設定 → バックアップ・機種変更 → Siki PC版の閲覧履歴をChMate標準履歴に追加** をタップします。
 3. Androidのファイル選択画面で「ダウンロード」から `siki-reading-history.v1.json` を選びます。
-4. 表示されたスレ名・サイト名からスレを選ぶとChMateで開きます。
+4. 読み込んだスレがChMateの標準閲覧履歴へ追加されます。追加件数は完了メッセージで確認できます。
 
 ## スマホで読んだスレをPCへ渡す
 
-1. ChMateの **Haiagaru設定 → バックアップ・機種変更 → Siki PC版へ閲覧履歴を書き出す（試験中）** をタップします。
-2. 保存先に「ダウンロード」を選び、初期名 `chmate-reading-history.v1.json` で保存します。
-3. USBまたはMEGAでこのファイルをPCへコピーし、リポジトリを展開したフォルダに置きます。
-4. WindowsではPowerShell、macOS/Linuxではターミナルで、次を実行します。
+1. ChMateの **Haiagaru設定 → バックアップ・機種変更 → ChMate閲覧履歴をSiki PC標準履歴用に書き出す** をタップします。
+2. 初期名 `chmate-reading-history-<時刻>.v1.json` のファイルを、PC版プラグインが接続するMEGA共有フォルダへ保存します。端末からそのフォルダを選べない場合は、ダウンロードへ保存してからMEGAへアップロードしてください。
+3. PC側に [Siki/ChMate同期プラグイン](https://github.com/areteruhiro/siki-haiagaru-sync) を導入し、MEGA接続と「Sikiの標準履歴・既読位置にも反映する」を有効にします。次回同期でSiki標準の「最近読んだスレッド」へ追加されます。
+
+JSONファイルを `siki_open.py` に渡す従来手順は、選択したURLを開くだけで標準履歴へ登録しません。標準一覧への反映にはPC側プラグインと上記の同期手順を使ってください。
+
+従来のURL起動手順を使う場合は、WindowsではPowerShell、macOS/Linuxではターミナルで次を実行します。
 
 ```powershell
-py -3 siki_open.py "chmate-reading-history.v1.json"
+py -3 siki_open.py "chmate-reading-history-1730000000000.v1.json"
 ```
 
-macOS/Linuxでは `python3 siki_open.py "chmate-reading-history.v1.json"` を実行します。スレ名の一部を入力してEnterを押し、開きたいスレの番号を選びます。空のままEnterを押すと全件を表示します。選択したURLはSikiのURL欄に貼り付けて開けます。
+実行時は例の日時部分を、書き出したファイルの実際の13桁の数字に置き換えてください。macOS/Linuxでは `python3 siki_open.py "chmate-reading-history-1730000000000.v1.json"` を実行します。スレ名の一部を入力してEnterを押し、開きたいスレの番号を選びます。空のままEnterを押すと全件を表示します。選択したURLはSikiのURL欄に貼り付けて開けます。
 
 Sikiを直接起動する場合は、コマンド末尾に `--siki "Siki実行ファイルのパス"` を追加します。Windowsでは `Siki.exe`、macOSでは例として `/Applications/Siki.app/Contents/MacOS/Siki`、Linuxでは使用中の実行ファイルを指定します。[Siki公式の起動オプション](https://sikiapp.net/startup/)
 

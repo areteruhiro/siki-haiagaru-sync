@@ -112,7 +112,9 @@ def install(profile: Path, plugins: Path, exchange: Path, minutes: int, source: 
             'intervalMinutes': minutes, 'megaDirect': True,
         }
         previous_config = installed_config(plugins)
-        for key in ('autoSync', 'syncOnStartup', 'importNativeHistory', 'showReceivedTab', 'sendThreadDetails'):
+        for key in ('autoSync', 'syncOnStartup', 'importNativeHistory', 'showReceivedTab', 'sendThreadDetails',
+                    'syncReadingHistory', 'syncThreadFavorites', 'syncReadPosition', 'syncPostHistory', 'syncResponseCounts', 'sendPostDetails',
+                    'sendResponseCounts', 'receivePostHistory', 'receiveResponseCounts', 'syncBoardFavorites', 'syncOwnMarks'):
             value = previous_config.get(key)
             if isinstance(value, bool):
                 config[key] = value

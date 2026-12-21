@@ -11,6 +11,12 @@
   "syncOnStartup": true,
   "importNativeHistory": true,
   "showReceivedTab": true,
-  "sendThreadDetails": true,
+  "syncReadingHistory": true,
+  "syncReadPosition": true,
+  "syncThreadFavorites": true,
+  "syncBoardFavorites": true,
+  "syncPostHistory": true,
+  "syncOwnMarks": true,
+  "syncResponseCounts": true,
   "megaDirect": true
 }

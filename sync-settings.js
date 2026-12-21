@@ -5,7 +5,15 @@
   const startup = document.getElementById('startup-sync')
   const nativeHistory = document.getElementById('native-history')
   const receivedTab = document.getElementById('received-tab')
-  const threadDetails = document.getElementById('thread-details')
+  const syncItems = {
+    syncReadingHistory: document.getElementById('sync-reading-history'),
+    syncReadPosition: document.getElementById('sync-read-position'),
+    syncThreadFavorites: document.getElementById('sync-thread-favorites'),
+    syncBoardFavorites: document.getElementById('sync-board-favorites'),
+    syncPostHistory: document.getElementById('sync-post-history'),
+    syncOwnMarks: document.getElementById('sync-own-marks'),
+    syncResponseCounts: document.getElementById('sync-response-counts')
+  }
   const receivedButton = document.querySelector('[data-action="received-tab"]')
   const save = document.getElementById('save-settings')
   const status = document.getElementById('status')
@@ -36,7 +44,7 @@
       syncOnStartup: startup.checked,
       importNativeHistory: nativeHistory.checked,
       showReceivedTab: receivedTab.checked,
-      sendThreadDetails: threadDetails.checked
+      ...Object.fromEntries(Object.entries(syncItems).map(([key, element]) => [key, element.checked]))
     } }
     save.disabled = true
     status.textContent = ''
@@ -50,7 +58,7 @@
     receivedTab.checked = settings.showReceivedTab
     showHistoryDestination()
     receivedButton.disabled = !receivedTab.checked
-    threadDetails.checked = settings.sendThreadDetails
+    for (const [key, element] of Object.entries(syncItems)) element.checked = settings[key] !== false
     save.disabled = false
     const login = document.querySelector('[data-action="login"]')
     login.hidden = !settings.megaDirect

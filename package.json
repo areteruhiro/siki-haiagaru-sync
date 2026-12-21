@@ -1,7 +1,7 @@
 {
   "name": "siki-haiagaru-sync",
-  "version": "1.4.0-beta.3",
-  "description": "Siki and ChMate thread history, favorites and read-position sync through MEGA",
+  "version": "1.4.0-beta.4",
+  "description": "Siki and ChMate history, read position, favorites, post history and response count sync through MEGA",
   "main": "index.js",
   "scripts": {
     "test": "node --test test_mega_transport.js"

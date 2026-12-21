@@ -212,7 +212,25 @@ def update_origin_state(exchange: Path, local: dict, remote: dict) -> None:
     safe_write(exchange / ORIGIN_LOCAL, encoded)
 
 
-def bookmark_docs(profile: Path) -> list[dict]:
+def canonical_board_url(raw) -> str | None:
+    if not isinstance(raw, str) or len(raw) > 2048:
+        return None
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname
+        if (parts.scheme not in ("http", "https") or not host or not DOMAIN.fullmatch(host)
+                or parts.username or parts.password or parts.port or parts.query or parts.fragment
+                or not re.fullmatch(r"/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?/?", parts.path)):
+            return None
+        if host.endswith(".5ch.net"):
+            host = host[:-4] + ".io"
+        return parts._replace(scheme="https" if host.endswith(".5ch.io") else parts.scheme,
+                              netloc=host, path=parts.path.rstrip("/") + "/").geturl()
+    except ValueError:
+        return None
+
+
+def bookmark_docs(profile: Path, kind="thread") -> list[dict]:
     # Siki 0.43.14 stores current favorite documents in SQLite.
     sqlite = profile / "bookmark.sqlite"
     legacy = profile / "bookmark.db"
@@ -235,9 +253,9 @@ def bookmark_docs(profile: Path) -> list[dict]:
             row = json.loads(text)
         except (json.JSONDecodeError, RecursionError):
             continue
-        if not isinstance(row, dict) or row.get("type") != "thread" or row.get("$$deleted"):
+        if not isinstance(row, dict) or row.get("type") != kind or row.get("$$deleted"):
             continue
-        url = canonical_thread_url(row.get("location"))
+        url = (canonical_board_url if kind == "board" else canonical_thread_url)(row.get("location"))
         if not url:
             continue
         star = integer(row.get("star"), 0, 5) or 0
@@ -315,7 +333,8 @@ PHONE_POSTS_LOCAL = "siki-phone-posts.v1.json"
 PHONE_POST_MARKER = "haiagaru-sync:phone-post-summary:v1"
 
 
-def write_thread_details(profile: Path, exchange: Path) -> None:
+def write_thread_details(profile: Path, exchange: Path, include_posts=True, include_counts=True,
+                         include_boards=False, include_marks=False) -> None:
     """Export counts and real Siki post timestamps, without exporting any post text."""
     details = {}
 
@@ -330,7 +349,7 @@ def write_thread_details(profile: Path, exchange: Path) -> None:
         row["postedAtMs"] = max(row["postedAtMs"], integer(posted) or 0)
 
     past = profile / "pastlog.sqlite"
-    if past.is_file() and not past.is_symlink():
+    if include_counts and past.is_file() and not past.is_symlink():
         with closing(sqlite3.connect(past.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(past_entries)")}
             if {"location", "title", "resnum", "updatedAt"}.issubset(columns):
@@ -338,7 +357,7 @@ def write_thread_details(profile: Path, exchange: Path) -> None:
                                                    "ORDER BY updatedAt DESC LIMIT ?", (MAX_ROWS,)):
                     record(url, title, total=total)
     posts = profile / "post_history.sqlite"
-    if posts.is_file() and not posts.is_symlink():
+    if (include_posts or include_marks) and posts.is_file() and not posts.is_symlink():
         with closing(sqlite3.connect(posts.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if {"post_thread", "post_history"}.issubset(tables):
@@ -347,14 +366,30 @@ def write_thread_details(profile: Path, exchange: Path) -> None:
                 if {"thread_id", "location", "title"}.issubset(thread_cols) and {"thread_id", "type", "timestamp"}.issubset(post_cols):
                     phone_filter = "AND (p.seq IS NULL OR p.seq<>?) " if "seq" in post_cols else ""
                     params = (PHONE_POST_MARKER, MAX_ROWS) if phone_filter else (MAX_ROWS,)
-                    for url, title, posted in db.execute(
-                            "SELECT t.location,t.title,MAX(p.timestamp) AS posted FROM post_history p "
-                            "JOIN post_thread t USING(thread_id) WHERE p.type='myself' AND p.timestamp>0 "
-                            f"{phone_filter}GROUP BY t.thread_id ORDER BY posted DESC LIMIT ?", params):
-                        record(url, title, posted=posted)
+                    if include_posts:
+                        for url, title, posted in db.execute(
+                                "SELECT t.location,t.title,MAX(p.timestamp) AS posted FROM post_history p "
+                                "JOIN post_thread t USING(thread_id) WHERE p.type='myself' AND p.timestamp>0 "
+                                f"{phone_filter}GROUP BY t.thread_id ORDER BY posted DESC LIMIT ?", params):
+                            record(url, title, posted=posted)
+                    if include_marks and "num" in post_cols:
+                        for raw, title, number in db.execute(
+                                "SELECT t.location,t.title,p.num FROM post_history p JOIN post_thread t USING(thread_id) "
+                                "WHERE p.type='myself' AND p.num BETWEEN 1 AND 1000000 "
+                                f"{phone_filter}ORDER BY p.timestamp DESC LIMIT ?", params):
+                            url = canonical_thread_url(raw)
+                            if not url or type(number) is not int:
+                                continue
+                            record(url, title)
+                            marks = details[url].setdefault("ownResponses", [])
+                            if number not in marks:
+                                marks.append(number)
     rows = sorted(details.values(), key=lambda row: (-row["postedAtMs"], row["url"]))[:MAX_ROWS]
     data = {"format": "siki-haiagaru-thread-details", "version": 1,
             "threads": sorted(rows, key=lambda row: row["url"])}
+    if include_boards:
+        data["boardFavorites"] = [{key: row[key] for key in ("url", "title", "bookmarkStar")}
+                                  for row in bookmark_docs(profile, "board")]
     safe_write(exchange / DETAILS_LOCAL, json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
 
 
@@ -424,19 +459,105 @@ def main_phone_posts() -> int:
     parser = argparse.ArgumentParser(description="スマホから受信した書き込み情報をSikiの標準一覧に反映します")
     parser.add_argument("profile", type=Path)
     parser.add_argument("exchange", type=Path)
+    parser.add_argument("--skip-posts", action="store_true")
+    parser.add_argument("--skip-counts", action="store_true")
+    parser.add_argument("--sync-board-favorites", action="store_true")
+    parser.add_argument("--sync-own-marks", action="store_true")
     args = parser.parse_args()
     source = args.exchange / PHONE_POSTS_LOCAL
     try:
         if source.is_symlink():
             raise ValueError("invalid phone post cache")
-        if not source.is_file():
-            return 0
-        with source.open("rb") as stream:
-            snapshot = normalize_document(stream.read(MAX_INPUT_BYTES + 1))
-        apply_phone_post_history(args.profile, snapshot)
+        if not args.skip_posts and source.is_file():
+            with source.open("rb") as stream:
+                snapshot = normalize_document(stream.read(MAX_INPUT_BYTES + 1))
+            apply_phone_post_history(args.profile, snapshot)
+        if not args.skip_counts:
+            apply_phone_response_counts(args.profile, args.exchange / "siki-phone-counts.v1.json")
+        if args.sync_own_marks:
+            apply_phone_own_marks(args.profile, args.exchange / "siki-phone-marks.v1.json")
+        if args.sync_board_favorites:
+            source = args.exchange / "siki-phone-boards.v1.json"
+            pending = []
+            if source.is_file() and not source.is_symlink() and source.stat().st_size <= MAX_INPUT_BYTES:
+                local = {row["url"] for row in bookmark_docs(args.profile, "board")}
+                for row in json.loads(source.read_bytes())[:MAX_ROWS]:
+                    url = canonical_board_url(row.get("url"))
+                    star = integer(row.get("bookmarkStar"), 1, 5)
+                    if url and star and url not in local:
+                        pending.append({"url": url, "bookmarkStar": star})
+            safe_write(args.exchange / "siki-pending-boards.v1.json",
+                       json.dumps(pending, separators=(",", ":")).encode())
     except (ValueError, OSError, sqlite3.Error, RecursionError):
         parser.exit(2, "Sikiの標準書き込み履歴への反映に失敗しました。\n")
     return 0
+
+
+def apply_phone_response_counts(profile: Path, source: Path) -> int:
+    if not source.exists():
+        return 0
+    if source.is_symlink() or not source.is_file() or source.stat().st_size > MAX_INPUT_BYTES:
+        raise ValueError("invalid phone response count cache")
+    rows = json.loads(source.read_bytes())
+    if not isinstance(rows, list) or len(rows) > MAX_ROWS:
+        raise ValueError("invalid phone response count rows")
+    database = profile / "pastlog.sqlite"
+    if not database.is_file() or database.is_symlink():
+        raise ValueError("Siki pastlog database is unavailable")
+    applied = 0
+    with closing(sqlite3.connect(database, timeout=10)) as db, db:
+        for url, count in rows:
+            key = parse_thread(canonical_thread_url(url) or "")
+            if not key or type(count) is not int or not 0 < count <= 2_147_483_647:
+                continue
+            applied += db.execute(
+                "UPDATE past_entries SET resnum=? WHERE site=? AND board=? AND threadkey=? "
+                "AND COALESCE(resnum,0)<?", (count, *key, count)).rowcount
+    return applied
+
+
+def apply_phone_own_marks(profile: Path, source: Path) -> int:
+    if not source.exists():
+        return 0
+    if source.is_symlink() or not source.is_file() or source.stat().st_size > MAX_INPUT_BYTES:
+        raise ValueError("invalid phone mark cache")
+    rows = json.loads(source.read_bytes())
+    if not isinstance(rows, list) or len(rows) > MAX_ROWS:
+        raise ValueError("invalid phone mark rows")
+    database = profile / "post_history.sqlite"
+    if not database.is_file() or database.is_symlink():
+        raise ValueError("Siki post history database is unavailable")
+    applied = 0
+    with closing(sqlite3.connect(database, timeout=10)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        for row in rows:
+            url = canonical_thread_url(row.get("url"))
+            key = parse_thread(url or "")
+            if not key:
+                continue
+            numbers = row.get("ownResponses", [])
+            if not isinstance(numbers, list) or len(numbers) > MAX_ROWS:
+                raise ValueError("invalid phone mark numbers")
+            numbers = {number for number in numbers if type(number) is int and 1 <= number <= 1_000_000}
+            if not numbers:
+                continue
+            thread_row = db.execute(
+                "SELECT thread_id FROM post_thread WHERE site=? AND board=? AND thread=? AND workspaceid IS NULL", key).fetchone()
+            if thread_row:
+                thread_id = thread_row[0]
+            else:
+                thread_id = db.execute(
+                    "INSERT INTO post_thread(site,board,thread,title,location,createdAt,updatedAt) VALUES (?,?,?,?,?,0,0)",
+                    (*key, str(row.get("title", ""))[:512], url)).lastrowid
+            for number in sorted(numbers):
+                if db.execute("SELECT 1 FROM post_history WHERE thread_id=? AND type='myself' AND an=?",
+                              (thread_id, number - 1)).fetchone():
+                    continue
+                applied += db.execute(
+                    "INSERT INTO post_history(thread_id,type,seq,an,num,createdAt,updatedAt) VALUES (?,'myself',?,?,?,0,0)",
+                    (thread_id, PHONE_POST_MARKER, number - 1, number)).rowcount
+    return applied
 
 
 def apply_history_and_positions(profile: Path, incoming: dict) -> int:
@@ -573,6 +694,13 @@ def main() -> int:
     parser.add_argument("incoming", type=Path, nargs="+")
     parser.add_argument("--skip-history", action="store_true")
     parser.add_argument("--skip-thread-details", action="store_true")
+    parser.add_argument("--skip-reading-history", action="store_true")
+    parser.add_argument("--skip-favorites", action="store_true")
+    parser.add_argument("--skip-read-position", action="store_true")
+    parser.add_argument("--skip-post-details", action="store_true")
+    parser.add_argument("--skip-response-counts", action="store_true")
+    parser.add_argument("--sync-board-favorites", action="store_true")
+    parser.add_argument("--sync-own-marks", action="store_true")
     args = parser.parse_args()
     try:
         if not args.profile.is_dir() or not args.exchange.is_dir():
@@ -584,17 +712,36 @@ def main() -> int:
             with incoming.open("rb") as stream:
                 documents.append(normalize_document(stream.read(MAX_INPUT_BYTES + 1)))
         remote = merge_documents(*documents)
-        local = read_profile(args.profile)
+        def select_fields(doc):
+            rows = []
+            for source_row in doc["threads"]:
+                row = dict(source_row)
+                if args.skip_reading_history:
+                    row["lastOpenedAtMs"] = 0
+                if args.skip_favorites:
+                    row["bookmarkStar"] = 0
+                if args.skip_read_position:
+                    row["readCount"], row["positionUpdatedAtMs"] = -1, 0
+                if row["lastOpenedAtMs"] or row["bookmarkStar"] or row["readCount"] >= 0:
+                    rows.append(row)
+            return dict(doc, threads=rows)
+
+        local = select_fields(read_profile(args.profile))
         combined = merge_documents(remote, local)
         update_origin_state(args.exchange, local, remote)
+        origin_path = args.exchange / ORIGIN_LOCAL
+        safe_write(origin_path, encode_document(select_fields(normalize_document(origin_path.read_bytes()))))
         encoded = encode_document(combined)
-        count = 0 if args.skip_history else apply_history_and_positions(args.profile, remote)
-        if not args.skip_thread_details:
-            write_thread_details(args.profile, args.exchange)
+        selected_remote = select_fields(remote)
+        count = 0 if args.skip_history else apply_history_and_positions(args.profile, selected_remote)
+        if not args.skip_thread_details or args.sync_board_favorites or args.sync_own_marks:
+            write_thread_details(args.profile, args.exchange, not args.skip_thread_details and not args.skip_post_details,
+                                 not args.skip_thread_details and not args.skip_response_counts, args.sync_board_favorites,
+                                 args.sync_own_marks)
         safe_write(args.exchange / OUTPUT_NAME, encoded)
         # Favorites are added through Siki's own UI command by the plugin, never by editing bookmark.db.
         local_favorites = {r["url"] for r in local["threads"] if r["bookmarkStar"] > 0}
-        pending = [r for r in remote["threads"] if r["bookmarkStar"] > 0 and r["url"] not in local_favorites]
+        pending = [r for r in selected_remote["threads"] if r["bookmarkStar"] > 0 and r["url"] not in local_favorites]
         safe_write(args.exchange / PENDING_BOOKMARKS,
                    json.dumps(pending, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     except (ValueError, OSError, sqlite3.Error, json.JSONDecodeError, RecursionError):
